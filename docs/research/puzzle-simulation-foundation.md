@@ -158,6 +158,8 @@ CGAL, and closed forks of the pair aren't possible. The exception: if an embedda
 for other tools is a goal, use the mixed option (a permissive geometry engine, a GPL
 application). Decide before accepting outside contributions.
 
+**Decided (2026-11-23):** Clay is now licensed GPL-3.0-or-later (it was MIT).
+
 ## 8. The Puzzle side: ADRs 0100-0110
 
 Puzzle's freeze on new ADRs (its ADR 0072) was lifted on 2026-11-22, after the Fable review.

@@ -77,6 +77,9 @@ GUI work.
 
 ## License
 
-[MIT](LICENSE) for now. The license is still open. The current leaning is
-GPL-3.0-or-later, the same as Puzzle, so code can move freely between the two (see section 7
-of the Puzzle notes). It will be settled before outside contributions are accepted.
+Copyright (C) 2026 acmeanvil
+
+Clay is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version. See [LICENSE](LICENSE) for the full text.
+
+This is the same license as Puzzle, so code can move freely between the two (see section 7
+of the [Puzzle notes](docs/research/puzzle-simulation-foundation.md#7-license)).
