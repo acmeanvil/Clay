@@ -12,6 +12,12 @@ implicit and explicit design.
 > project before relying on it. Items most likely to be out of date: Hyperganic's status,
 > Altair's integration into Siemens, OpenVDB's current license, and the AI CAD start-ups.
 
+> **Update (2026-11-22).** Simulation is to be built on **Puzzle**, the maintainer's
+> FEM/CFD pre- and post-processor, rather than on new code around MFEM or other solvers. See
+> [Puzzle as Clay's simulation foundation](puzzle-simulation-foundation.md). It changes
+> section 4 (the simulation layer and phase 4) and section 6 (the license leaning is now
+> GPL-3.0-or-later). The rest of these notes stands as written.
+
 ---
 
 ## 1. Background
@@ -140,6 +146,9 @@ LEAP 71 works, but open, and with exact explicit geometry where engineering need
 └──────────────────────────────────────────────────────────────┘
 ```
 
+*Update: the "FEA (MFEM)" part of the checks layer becomes Puzzle; see the
+[Puzzle notes](puzzle-simulation-foundation.md), section 4.*
+
 ### What each part does
 
 1. **Explicit where engineering needs exactness:** interfaces, bolt holes, sealing faces,
@@ -175,7 +184,7 @@ LEAP 71 works, but open, and with exact explicit geometry where engineering need
 | **1. AI loop** | MCP server exposing build, render, measure and check; works with any agent, including looking_glass/lg-agent; a set of test design tasks | +2–3 months |
 | **2. GUI** | Viewport (GPU-rendered field preview), parameter panel, graph or code view, undo and history | 3–5 people, 6–9 months |
 | **3. Hybrid accuracy** | Exact explicit regions in the output, STEP export of hybrid parts, wall-thickness and overhang checks | 6–12 months; **the hardest technical risk** |
-| **4. Simulation in the loop** | MFEM or an immersed-boundary FEA directly on fields; stress-graded lattices; topology optimization | 6–12 months; needs simulation expertise |
+| **4. Simulation in the loop** | MFEM or an immersed-boundary FEA directly on fields; stress-graded lattices; topology optimization. *Update: built on Puzzle instead, which shortens this phase; see the Puzzle notes, sections 3–5* | 6–12 months; needs simulation expertise |
 | **5. Learned parts** | Learned shapes, simulation surrogates, AI fine-tuned on the design language | Ongoing; needs data |
 
 \*These are speculative estimates for an experienced team. A useful open prototype
@@ -269,7 +278,13 @@ the full desktop app could be GPL (so it can link CGAL, and closed forks of the 
 possible). This adds some bookkeeping, but it keeps the most valuable reusable piece
 embeddable.
 
-### Current leaning (to revisit)
+### Current leaning (superseded)
+
+> **Superseded (2026-11-22)** by section 7 of the
+> [Puzzle notes](puzzle-simulation-foundation.md#7-license): with Puzzle (GPL-3.0-or-later)
+> as the simulation foundation, the leaning is now **GPL-3.0-or-later** for Clay, or the
+> mixed option if an embeddable engine is a goal. The earlier leaning is kept below for the
+> record.
 
 1. **Stay permissive for the prototype (phases 0–1).** The permissive and LGPL components
    cover everything those phases need, and an embeddable engine plus an MCP server reaches
