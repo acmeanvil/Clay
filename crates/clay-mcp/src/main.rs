@@ -77,7 +77,8 @@ struct RenderRequest {
     azimuth: Option<f32>,
     /// Degrees above the horizontal (default 30 with `azimuth`; 90 looks straight down).
     elevation: Option<f32>,
-    /// Image width and height in pixels (default 768, at most 1536).
+    /// The image's longer side in pixels (default 768, at most 1536); the other side follows
+    /// the part's shape in this view.
     size: Option<u32>,
     /// Cut the part to see inside. Without a view, the camera looks at the cut face.
     section: Option<SectionArg>,
@@ -87,8 +88,9 @@ struct RenderRequest {
 struct MeasureRequest {
     /// The design's id from `build`.
     design: String,
-    /// Mesh cell size in mm (default: about 1/250 of the part's largest size). Smaller is
-    /// slower but catches thinner walls.
+    /// Mesh cell size in mm (default: about 1/250 of the part's largest size). About a
+    /// quarter of the thinnest wall you need to check is enough (0.2 mm for a 0.8 mm wall);
+    /// halving it makes measuring 4 to 8 times slower.
     resolution: Option<f32>,
     /// A minimum wall thickness in mm to check against: reports how much of the surface is
     /// thinner, and where.

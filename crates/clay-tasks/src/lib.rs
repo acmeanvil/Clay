@@ -30,7 +30,8 @@ pub struct Task {
     pub title: String,
     /// What the agent is told (the checker adds how to work and where to save).
     pub brief: String,
-    /// Measuring resolution in mm (default: Clay's, about 1/250 of the part's size).
+    /// Measuring resolution in mm (default: a quarter of the `wall` check's minimum, or
+    /// Clay's default if that's finer).
     pub resolution: Option<f32>,
     pub checks: Vec<Check>,
 }
@@ -68,10 +69,24 @@ pub enum Check {
         what: Option<String>,
     },
     /// Wall thickness: at most `max_share` (a fraction, e.g. 0.01) of the surface may be
-    /// thinner than `min`.
-    Wall { min: f32, max_share: f32 },
+    /// thinner than `min`, less a measuring tolerance `tol` (default 0.02 mm: a wall built
+    /// to exactly the minimum measures a few thousandths under it).
+    Wall {
+        min: f32,
+        max_share: f32,
+        tol: Option<f32>,
+    },
     /// Volume limits, in mm³.
     Volume { min: Option<f32>, max: Option<f32> },
+    /// A lattice repeats every `period` mm along each axis inside a box: at least
+    /// `min_match` (a fraction, default 0.95) of sample points are solid or empty alike
+    /// one period further along every axis.
+    Period {
+        lower: [f32; 3],
+        upper: [f32; 3],
+        period: f32,
+        min_match: Option<f32>,
+    },
     /// How full a box is (the solid fraction, 0 to 1): tells a lattice from solid or empty.
     Fill {
         lower: [f32; 3],
@@ -177,7 +192,16 @@ pub fn check(task: &Task, script: &str) -> Report {
         Check::Wall { min, .. } => Some(*min),
         _ => None,
     });
-    let m = match clay_core::measure(&design, task.resolution, min_wall) {
+    let wall_limit = task.checks.iter().find_map(|c| match c {
+        Check::Wall { min, tol, .. } => Some(min - tol.unwrap_or(WALL_TOL)),
+        _ => None,
+    });
+    // Without a resolution in the task, measure the way the guide tells agents to: at a
+    // quarter of the minimum wall (or Clay's default, if that's finer).
+    let resolution = task
+        .resolution
+        .or_else(|| min_wall.map(|w| (w / 4.0).min(clay_core::default_resolution(&design.bounds))));
+    let m = match clay_core::measure(&design, resolution, wall_limit) {
         Ok(m) => m,
         Err(e) => {
             return Report {
@@ -295,10 +319,15 @@ fn check_one(c: &Check, d: &Design, m: &Measurement) -> Outcome {
                 },
             }
         }
-        Check::Wall { min, max_share } => {
+        Check::Wall {
+            min,
+            max_share,
+            tol,
+        } => {
             let label = format!(
-                "wall thickness ≥ {min} mm (at most {:.1}% of the surface thinner)",
-                max_share * 100.0
+                "wall thickness ≥ {min} mm (at most {:.1}% of the surface thinner than {:.3})",
+                max_share * 100.0,
+                min - tol.unwrap_or(WALL_TOL)
             );
             match &m.wall {
                 None => Outcome {
@@ -335,6 +364,23 @@ fn check_one(c: &Check, d: &Design, m: &Measurement) -> Outcome {
                 detail: format!("measured {:.1} mm³", m.volume),
             }
         }
+        Check::Period {
+            lower,
+            upper,
+            period,
+            min_match,
+        } => {
+            let want = min_match.unwrap_or(0.95);
+            let got = periodicity(d, lower, upper, *period);
+            Outcome {
+                label: format!(
+                    "lattice repeats every {period} mm ({:.0}% match)",
+                    want * 100.0
+                ),
+                pass: got >= want,
+                detail: format!("{:.1}% of samples match one period along", got * 100.0),
+            }
+        }
         Check::Fill {
             lower,
             upper,
@@ -362,8 +408,47 @@ fn check_one(c: &Check, d: &Design, m: &Measurement) -> Outcome {
     }
 }
 
+/// Default measuring tolerance for `wall` checks, in mm.
+const WALL_TOL: f32 = 0.02;
+
 /// Samples per axis for `fill`.
 const FILL_SAMPLES: usize = 32;
+
+/// The share of sample points in a box (shrunk by one period, so shifted points stay
+/// inside it) that are solid or empty alike one period further along X, Y and Z.
+pub fn periodicity(d: &Design, lower: &[f32; 3], upper: &[f32; 3], period: f32) -> f32 {
+    let n = 16;
+    let mut base = Vec::with_capacity(n * n * n);
+    for i in 0..n {
+        for j in 0..n {
+            for k in 0..n {
+                let at = |a: usize, t: usize| {
+                    lower[a] + (upper[a] - period - lower[a]) * (t as f32 + 0.5) / n as f32
+                };
+                base.push([at(0, i), at(1, j), at(2, k)]);
+            }
+        }
+    }
+    let here = d.eval(&base);
+    let mut matches = 0;
+    for axis in 0..3 {
+        let shifted: Vec<[f32; 3]> = base
+            .iter()
+            .map(|p| {
+                let mut q = *p;
+                q[axis] += period;
+                q
+            })
+            .collect();
+        let there = d.eval(&shifted);
+        matches += here
+            .iter()
+            .zip(&there)
+            .filter(|(a, b)| (**a < 0.0) == (**b < 0.0))
+            .count();
+    }
+    matches as f32 / (3 * base.len()) as f32
+}
 
 /// The solid fraction of a box, from a grid of samples.
 pub fn fill(d: &Design, lower: &[f32; 3], upper: &[f32; 3]) -> f32 {

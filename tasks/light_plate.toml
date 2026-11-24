@@ -1,7 +1,7 @@
 id = "light_plate"
-title = "A lightened mounting plate"
+title = "A lightened mounting plate with a target volume"
 brief = """
-Design a mounting plate to be 3D printed, as light as the rules below allow:
+Design a lightened mounting plate to be 3D printed:
 
 - 100 mm in X, 60 mm in Y, 8 mm thick in Z, with its lower corner at the origin.
 - Four M4 clearance holes, 4.5 mm in diameter, straight through, centered 6 mm in from each
@@ -10,7 +10,7 @@ Design a mounting plate to be 3D printed, as light as the rules below allow:
 - Solid skins at least 1.0 mm thick on all faces, lining the holes too; any lattice you like
   inside.
 - Every wall at least 1.0 mm thick.
-- Volume at most 26,000 mm³ (a solid plate is about 47,500 mm³).
+- Total volume between 21,000 and 21,800 mm³ (a solid plate is about 47,500 mm³).
 """
 
 [[checks]]
@@ -70,7 +70,8 @@ max = 0.7
 
 [[checks]]
 kind = "volume"
-max = 26000
+min = 21000
+max = 21800
 
 [[checks]]
 kind = "wall"

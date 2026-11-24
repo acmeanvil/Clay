@@ -139,7 +139,8 @@ pub struct Rendered {
 
 const BACKGROUND: [u8; 3] = [34, 38, 46];
 
-/// Render a square image `size` pixels wide.
+/// Render an image whose longer side is `size` pixels; the other side follows the
+/// part's projected shape (at least a quarter of `size`).
 pub fn render(
     design: &Design,
     view: View,
@@ -158,7 +159,34 @@ pub fn render(
     let up = eye.cross(&right);
     // World (screen) axes: x right, y up, z toward the camera.
     let rot = Matrix3::from_columns(&[right, up, eye]);
-    let scale = bounds.radius().max(1e-3) * 1.04;
+
+    // Frame the part by its projected extent: half its width, height and depth on screen
+    // (the box's support along each screen axis), with a little margin.
+    let half = bounds.size().map(|v| v / 2.0);
+    let extent = |axis: &Vector3<f32>| {
+        (axis.x.abs() * half[0] + axis.y.abs() * half[1] + axis.z.abs() * half[2]).max(1e-3)
+    };
+    let margin = 1.06;
+    let (hw, hh, hd) = (
+        extent(&right) * margin,
+        extent(&up) * margin,
+        extent(&eye) * margin,
+    );
+    // The longer side is `size` pixels; the shorter follows the part's shape (at least a
+    // quarter of `size`).
+    let short = |a: f32, b: f32| ((size as f32 * a / b).round() as u32).clamp(size / 4, size);
+    let (w, h) = if hw >= hh {
+        (size, short(hh, hw))
+    } else {
+        (short(hw, hh), size)
+    };
+    // Fidget maps the shorter image side to [-1, 1]; scale so both extents fit.
+    let m = w.min(h) as f32;
+    let scale = (hw * m / w as f32).max(hh * m / h as f32);
+    // Voxels along the view: enough to span the part's depth at the same scale, and no
+    // fewer than the shorter side (Fidget scales by the smallest of all three sizes).
+    let depth = ((hd * m / scale).ceil() as u32 + 2).max(w.min(h));
+
     let c = bounds.center();
     let mut world_to_model = Matrix4::identity();
     world_to_model
@@ -169,7 +197,7 @@ pub fn render(
         .copy_from(&Vector3::new(c[0], c[1], c[2]));
 
     let cfg = RenderConfig {
-        image_size: RenderSize::new(size, size, size),
+        image_size: RenderSize::new(w, h, depth),
         world_to_model,
     };
     let shape = JitShape::from(tree);
@@ -178,37 +206,61 @@ pub fn render(
             .try_into()
             .map_err(|_| "the shape has extra variables")?,
     );
-    let shaded = effects::apply_shading(&image, true, Some(&ThreadPool::Global));
+    let threads = Some(&ThreadPool::Global);
+    let occlusion = effects::blur_ssao(&effects::compute_ssao(&image, threads), threads);
 
-    let (w, h) = (size as usize, size as usize);
-    let mut rgb = vec![0u8; w * h * 3];
+    let (wu, hu) = (w as usize, h as usize);
+    let mut rgb = vec![0u8; wu * hu * 3];
     let mut blank = true;
-    for y in 0..h {
-        for x in 0..w {
-            let px = if image[(y, x)].depth > 0 {
+    for y in 0..hu {
+        for x in 0..wu {
+            let px = image[(y, x)];
+            let color = if px.depth > 0 {
                 blank = false;
-                shaded[(y, x)]
+                shade(px.normal, occlusion[(y, x)])
             } else {
                 BACKGROUND
             };
-            rgb[(y * w + x) * 3..][..3].copy_from_slice(&px);
+            rgb[(y * wu + x) * 3..][..3].copy_from_slice(&color);
         }
     }
-    draw_axes(&mut rgb, w, h, &rot);
+    draw_axes(&mut rgb, wu, hu, &rot);
     Ok(Rendered {
-        png: encode_png(&rgb, size, size)?,
-        width: size,
-        height: size,
-        mm_per_px: 2.0 * scale / size as f32,
+        png: encode_png(&rgb, w, h)?,
+        width: w,
+        height: h,
+        mm_per_px: 2.0 * scale / m,
         blank,
     })
+}
+
+/// Grey shading from a surface normal (screen frame: x right, y down, z toward the
+/// camera) and ambient occlusion. A key light from the upper left and a weaker fill from
+/// the right give faces of different orientation different tones, and nothing reaches
+/// pure white, so detail stays visible on faces turned toward the camera.
+fn shade(normal: [f32; 3], occlusion: f32) -> [u8; 3] {
+    let n = Vector3::from(normal);
+    let len = n.norm();
+    if len.is_nan() || len <= 0.0 {
+        return [128; 3];
+    }
+    let n = n / len;
+    let key = Vector3::new(-0.5, -0.45, 0.75).normalize();
+    let fill = Vector3::new(0.6, 0.2, 0.5).normalize();
+    let mut light = 0.2 + 0.62 * n.dot(&key).max(0.0) + 0.22 * n.dot(&fill).max(0.0);
+    if occlusion.is_finite() {
+        light *= occlusion * 0.5 + 0.5;
+    }
+    let v = (light.clamp(0.0, 0.94) * 255.0) as u8;
+    // A slightly cool grey, so the part stands apart from the background.
+    [v.saturating_sub(4), v.saturating_sub(1), v]
 }
 
 /// An axis marker in the lower-left corner: X red, Y green, Z blue.
 fn draw_axes(rgb: &mut [u8], w: usize, h: usize, rot: &Matrix3<f32>) {
     let len = (w.min(h) as f32 * 0.06).max(16.0);
     let origin = (len * 1.4, h as f32 - len * 1.4);
-    let colors = [[235, 80, 70], [90, 200, 90], [90, 140, 245]];
+    let colors = MARKER_COLORS;
     // Draw the axis pointing most toward the camera first, so the others cross it.
     let mut order = [0usize, 1, 2];
     order.sort_by(|a, b| rot[(*b, 2)].total_cmp(&rot[(*a, 2)]));
@@ -230,10 +282,20 @@ fn line(rgb: &mut [u8], w: usize, h: usize, a: (f32, f32), b: (f32, f32), color:
             let (px, py) = (x as isize + dx, y as isize + dy);
             if px >= 0 && py >= 0 && (px as usize) < w && (py as usize) < h {
                 let i = (py as usize * w + px as usize) * 3;
-                rgb[i..i + 3].copy_from_slice(&color);
+                // Only over the background, so it never hides the part.
+                if rgb[i..i + 3] == BACKGROUND || colors_marker(&rgb[i..i + 3]) {
+                    rgb[i..i + 3].copy_from_slice(&color);
+                }
             }
         }
     }
+}
+
+const MARKER_COLORS: [[u8; 3]; 3] = [[235, 80, 70], [90, 200, 90], [90, 140, 245]];
+
+/// Whether a pixel is already part of the marker (axes may cross each other).
+fn colors_marker(px: &[u8]) -> bool {
+    MARKER_COLORS.iter().any(|c| px == c)
 }
 
 fn encode_png(rgb: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
@@ -272,19 +334,66 @@ mod tests {
 
     #[test]
     fn named_views_face_the_right_way() {
-        // A post at +X: from the front it's on the right, from the left it's hidden
-        // behind nothing but seen face-on in the middle, from the top it's on the right.
+        // A post at +X: from the front it stands on the right; from the back, on the left.
         let d = Design::build(
             "union(cuboid([-10, -10, 0], [10, 10, 2]), cuboid([8, -1, 0], [10, 1, 20]))",
         )
         .unwrap();
+        // Is anything drawn in the top half of the column at a fraction of the width?
+        let tall = |r: &Rendered, fx: f32| {
+            let x = (r.width as f32 * fx) as usize;
+            (0..r.height as usize / 2).any(|y| pixel(&r.png, x, y) != BACKGROUND)
+        };
         let front = render(&d, View::Named("front"), 128, None).unwrap();
-        // The tall post stands up on the right half of the front view.
-        let col = |r: &Rendered, x: usize| (0..64).any(|y| pixel(&r.png, x, y) != BACKGROUND);
-        assert!(col(&front, 90), "post should be at the right, top half");
-        assert!(!col(&front, 30), "nothing tall on the left");
+        assert!(
+            tall(&front, 0.85) && !tall(&front, 0.3),
+            "post on the right from the front"
+        );
         let back = render(&d, View::Named("back"), 128, None).unwrap();
-        assert!(col(&back, 38) && !col(&back, 98), "mirrored from the back");
+        assert!(
+            tall(&back, 0.15) && !tall(&back, 0.7),
+            "post on the left from the back"
+        );
+    }
+
+    fn decoded(png_bytes: &[u8]) -> (u32, u32) {
+        let reader = png::Decoder::new(std::io::Cursor::new(png_bytes))
+            .read_info()
+            .unwrap();
+        (reader.info().width, reader.info().height)
+    }
+
+    #[test]
+    fn faces_get_different_tones_and_none_is_white() {
+        // In an iso view of a cube, the top, left and right faces are lit differently.
+        let d = Design::build("cuboid([0, 0, 0], [10, 10, 10])").unwrap();
+        let r = render(&d, View::Named("iso"), 256, None).unwrap();
+        let at = |fx: f32, fy: f32| {
+            pixel(
+                &r.png,
+                (r.width as f32 * fx) as usize,
+                (r.height as f32 * fy) as usize,
+            )
+        };
+        let (top, left, right) = (at(0.5, 0.27), at(0.3, 0.6), at(0.7, 0.6));
+        assert!(
+            top[2] > left[2] + 10 && left[2] > right[2] + 10,
+            "{top:?} {left:?} {right:?}"
+        );
+        assert!(top[2] < 245, "{top:?}");
+    }
+
+    #[test]
+    fn long_thin_parts_get_wide_images() {
+        let d = Design::build("cuboid([0, 0, 0], [100, 6, 8])").unwrap();
+        let r = render(&d, View::Named("front"), 400, None).unwrap();
+        let (w, h) = decoded(&r.png);
+        assert_eq!((w, h), (r.width, r.height));
+        assert_eq!(w, 400);
+        assert!(h < 200, "{w}×{h}");
+        // Still all of it in frame: the part reaches near both ends.
+        assert_ne!(pixel(&r.png, 40, (h / 2) as usize), BACKGROUND);
+        assert_ne!(pixel(&r.png, 360, (h / 2) as usize), BACKGROUND);
     }
 
     #[test]

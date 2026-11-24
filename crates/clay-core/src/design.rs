@@ -251,7 +251,7 @@ mod tests {
             .and_then(|rest| rest.split("```").next())
             .unwrap();
         let d = Design::build(example).unwrap();
-        assert_eq!(d.features.len(), 2);
+        assert_eq!(d.features.len(), 4);
         // Every call the guide documents.
         for script in [
             "cuboid([0, 0, 0], [1, 2, 3])",

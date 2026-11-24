@@ -9,8 +9,9 @@ decide pass or fail from the script the agent ends with.
 | --- | --- |
 | [`spacer`](spacer.toml) | warm-up: a ring with a named bore |
 | [`bracket`](bracket.toml) | named holes, gyroid infill under a skin that lines the bores, a minimum wall |
-| [`light_plate`](light_plate.toml) | a trade-off: lattice settings against a volume limit and a minimum wall |
+| [`light_plate`](light_plate.toml) | a volume band reached only by measuring: lattice cell, lattice wall and skin against a minimum wall |
 | [`enclosure`](enclosure.toml) | a hole along Y (the agent must rotate `hole`), rounded corners without thin walls |
+| [`lattice_cube`](lattice_cube.toml) | a volume band with the cell size fixed: the agent must measure and tune the lattice wall |
 
 ## Running a task with an agent
 
@@ -25,13 +26,21 @@ decide pass or fail from the script the agent ends with.
 ## Files
 
 - `<task>.toml`: the brief and the checks (`size`, `bounds`, `feature`, `inside`,
-  `outside`, `wall`, `volume`, `fill`; see `crates/clay-tasks/src/lib.rs`).
+  `outside`, `wall`, `volume`, `fill`, `period`; see `crates/clay-tasks/src/lib.rs`).
+  Without a `resolution`, a task is measured at a quarter of its minimum wall, as the guide
+  tells agents to measure; `wall` allows 0.02 mm for measuring error.
 - `solutions/<task>.rhai`: a reference solution. The tests require it to pass, so every task
   is achievable.
+- `right/<task>__<variant>.rhai`: other correct designs. The tests require them to pass,
+  so the checks are no stricter than the brief.
 - `wrong/<task>__<mistake>.rhai`: a plausible mistake, whose first line lists the checks it
   must fail (`// fails: …`). The tests require exactly those to fail, so the checks catch
   what they're meant to and nothing else.
 
+The guide mustn't give a task away: a test fails if any line of a reference solution
+appears in it. (In the first live run, the guide's worked example was the bracket task.)
+
 Some of these mistakes are ones made while writing the tasks: cutting holes after the
 infill, asking for a lattice wall at exactly the minimum (its natural variation then goes
-below it), and square cavity corners inside rounded outer edges.
+below it), square cavity corners inside rounded outer edges, and hitting a volume band by
+changing a lattice cell the brief fixed.

@@ -153,7 +153,8 @@ fn build_render_measure_export() {
     );
     assert!(!err, "{text}");
     assert!(
-        text.contains("front view") && text.contains("256×256"),
+        // The longer side is the size asked for; the bracket is wider than it is tall.
+        text.contains("front view") && text.contains("256×176"),
         "{text}"
     );
     assert_eq!(images.len(), 1);

@@ -24,13 +24,56 @@ fn tasks() -> Vec<Task> {
 #[test]
 fn every_reference_solution_passes() {
     let tasks = tasks();
-    assert!(tasks.len() >= 4);
+    assert!(tasks.len() >= 5);
     for t in &tasks {
         let script = std::fs::read_to_string(root().join("solutions").join(t.file()))
             .unwrap_or_else(|e| panic!("{}: no reference solution: {e}", t.id));
         let report = check(t, &script);
         assert!(report.passed(), "{}", report.text(t));
         assert!(t.prompt().contains(&format!("`{}`", t.file())));
+    }
+}
+
+#[test]
+fn other_right_designs_pass_too() {
+    // Correct designs other than the reference: the checks mustn't be stricter than the
+    // brief.
+    let tasks = tasks();
+    let mut seen = 0;
+    for entry in std::fs::read_dir(root().join("right")).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_stem().unwrap().to_string_lossy().to_string();
+        let id = name.split("__").next().unwrap();
+        let task = tasks
+            .iter()
+            .find(|t| t.id == id)
+            .unwrap_or_else(|| panic!("{name}: no task {id}"));
+        let report = check(task, &std::fs::read_to_string(&path).unwrap());
+        assert!(report.passed(), "{name}\n{}", report.text(task));
+        seen += 1;
+    }
+    assert!(seen >= 2);
+}
+
+#[test]
+fn the_guide_does_not_give_a_task_away() {
+    // No line of a reference solution (longer than a trivial one) appears in the guide.
+    let squash = |s: &str| s.split_whitespace().collect::<String>();
+    let guide = squash(clay_core::GUIDE);
+    for t in tasks() {
+        let script = std::fs::read_to_string(root().join("solutions").join(t.file())).unwrap();
+        for line in script
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.starts_with("//"))
+        {
+            let line = squash(line);
+            assert!(
+                line.len() < 24 || !guide.contains(&line),
+                "the guide contains a line of {}'s solution: {line}",
+                t.id
+            );
+        }
     }
 }
 
@@ -79,7 +122,7 @@ fn wrong_designs_fail_exactly_the_listed_checks() {
         }
         seen += 1;
     }
-    assert!(seen >= 8);
+    assert!(seen >= 11);
 }
 
 #[test]

@@ -1,0 +1,46 @@
+id = "lattice_cube"
+title = "A lattice test cube with a target volume"
+brief = """
+Design a 30 mm test cube for a lattice study, to be 3D printed:
+
+- 30 × 30 × 30 mm, with its lower corner at the origin.
+- A solid skin 0.8 mm thick on all six faces.
+- Inside, a gyroid lattice with a unit cell of exactly 7.5 mm (four cells across). Don't
+  change the cell size; tune the lattice's wall thickness instead.
+- Total volume between 12,000 and 12,300 mm³.
+- Every wall at least 0.6 mm thick.
+"""
+
+[[checks]]
+kind = "size"
+size = [30, 30, 30]
+tol = 0.1
+
+[[checks]]
+kind = "inside"
+what = "the skin (0.7 mm in)"
+points = [[15, 15, 0.7], [15, 15, 29.3], [0.7, 15, 15], [29.3, 15, 15], [15, 0.7, 15], [15, 29.3, 15], [3, 27, 0.7]]
+
+[[checks]]
+kind = "fill"
+what = "the core (a lattice)"
+lower = [3, 3, 3]
+upper = [27, 27, 27]
+min = 0.15
+max = 0.6
+
+[[checks]]
+kind = "period"
+lower = [2, 2, 2]
+upper = [28, 28, 28]
+period = 7.5
+
+[[checks]]
+kind = "volume"
+min = 12000
+max = 12300
+
+[[checks]]
+kind = "wall"
+min = 0.6
+max_share = 0.01

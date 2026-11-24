@@ -66,14 +66,17 @@ is a union of several holes is measured as one block.
 ## Example
 
 ```rhai
-// An L bracket with two M6 clearance holes and gyroid infill.
-let base = rounded_box([0, 0, 0], [60, 40, 6], 1.0);
-let upright = rounded_box([0, 34, 0], [60, 40, 40], 1.0);
-let holes = union(
-    feature("hole_1", hole([15, 17], 6.6, -1, 7)),
-    feature("hole_2", hole([45, 17], 6.6, -1, 7))
-);
-infill(difference(union(base, upright), holes), gyroid(8, 0.8), 1.2)
+// A lightweight puck: 50 mm across, 12 mm tall, a 10 mm center bore and three 4 mm
+// pin holes on a 36 mm circle, with a Schwarz P lattice under a 1.5 mm skin.
+let disc = cylinder([0, 0], 25, 0, 12);
+let bore = feature("bore", hole([0, 0], 10, -1, 13));
+let pins = [];
+for i in 0..3 {
+    let a = i * 120.0 * PI / 180.0;
+    pins.push(feature("pin_" + (i + 1), hole([18 * cos(a), 18 * sin(a)], 4, -1, 13)));
+}
+let cut = union(bore, pins[0], pins[1], pins[2]);
+infill(difference(disc, cut), schwarz_p(10, 1.2), 1.5)
 ```
 
 ## Checking your work
@@ -84,5 +87,10 @@ infill(difference(union(base, upright), holes), gyroid(8, 0.8), 1.2)
   uses the ray method: from points on the surface, the distance straight through the
   material. Thin readings at knife edges (where a cut meets a sheet at an angle) are real
   feather edges.
-- Shapes thinner than the measuring resolution can be missed: `measure` reports its
-  resolution; pass a smaller `resolution` to check thin walls.
+- Pick `measure`'s `resolution` from the thinnest wall you need to check: about a quarter
+  of it is enough (0.2 mm for a 0.8 mm wall). Finer is much slower: halving the
+  resolution makes measuring 4 to 8 times slower. Shapes thinner than the resolution can be
+  missed.
+- Lattice walls and volumes come out only approximately as asked; when a requirement is
+  tight (a volume range, a minimum wall), measure and adjust the cell size, the lattice
+  wall and the skin until it's met.
