@@ -3,8 +3,9 @@
 **AI-assisted CAD that combines implicit (field-based) and explicit (B-rep) design, with
 simulation in the loop.**
 
-> **Status: early planning.** There is no code yet. This README describes what Clay is
-> intended to be; everything here may change as the research and first prototypes progress.
+> **Status: milestone 1 in progress.** The geometry MCP server works (implicit geometry
+> only, no Open CASCADE yet); the test design tasks are next. Most of this README describes
+> what Clay is intended to be, and may change as the prototypes progress.
 
 ## What Clay is meant to be
 
@@ -58,13 +59,50 @@ geometry.
 ## First milestones
 
 1. A small **geometry MCP server** with `build`, `render`, `measure` and `export` tools over
-   an implicit engine and Open CASCADE. An AI agent uses it on a set of test design tasks,
-   for example "a bracket with these bolt holes, gyroid infill, minimum wall 0.8 mm."
+   an implicit engine. An AI agent uses it on a set of test design tasks, for example "a
+   bracket with these bolt holes, gyroid infill, minimum wall 0.8 mm." Open CASCADE is left
+   out of this milestone, so the agent loop is tested on one kind of geometry first; the
+   language names explicit features (`feature("hole_1", …)`) so they can become exact B-rep
+   later. Adding Open CASCADE is the first step after it.
 2. **Clay to Puzzle by files:** a gyroid-filled part exported as 3MF and simulated in
    Puzzle, then the same part as a homogenised material, checked against each other.
 
 Both show early where the AI, the hybrid geometry and the simulation break down, before any
 GUI work.
+
+## Try it
+
+Clay is a Rust workspace: `clay-core` (the geometry, on [Fidget](https://github.com/mkeeter/fidget))
+and `clay-mcp` (the MCP server, over stdio). It needs Rust from [rustup](https://rustup.rs).
+
+```sh
+cargo build --release                         # target/release/clay-mcp
+cargo test --release                          # unit tests and an end-to-end MCP test
+cargo run --release -p clay-core --example render -- examples/bracket.rhai bracket.png iso
+```
+
+Designs are [Rhai](https://rhai.rs) scripts in millimetres, Z up; the language is described in
+[the guide](crates/clay-core/src/guide.md), which agents read through the `guide` tool. The
+server's tools:
+
+| Tool | What it does |
+| --- | --- |
+| `guide` | the design language |
+| `build` | run a script; returns an id (`d1`, …), approximate bounds and named features |
+| `render` | a shaded PNG from a named view or any angle, optionally cut by a section plane |
+| `measure` | exact bounds, volume, area, wall thickness and each named feature (from a mesh) |
+| `export` | an STL or 3MF file |
+
+To give it to an agent in looking_glass, add it to `~/.config/looking-glass/config.toml`:
+
+```toml
+[[mcp_servers]]
+name = "clay"
+command = "/path/to/Clay/target/release/clay-mcp"
+```
+
+Exports are written relative to the folder the agent's session runs in. Renders reach the
+model as images with lg-agent's Claude, OpenAI and Google models (looking_glass ADR-0005).
 
 ## Documentation
 

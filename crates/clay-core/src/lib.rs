@@ -1,0 +1,20 @@
+//! Clay's geometry core (milestone 1): designs are Rhai scripts over Fidget's implicit
+//! surfaces. A design is built (run and bounded), rendered to PNG, measured (bounds,
+//! volume, wall thickness, named features) and exported (STL, 3MF).
+//!
+//! Units are millimetres; Z is up.
+
+mod bounds;
+mod design;
+mod export;
+mod measure;
+mod render;
+
+/// The design language, for agents (the MCP server's `guide` tool) and people.
+pub const GUIDE: &str = include_str!("guide.md");
+
+pub use bounds::SEARCH;
+pub use design::{Aabb, BuildError, Design, Feature, PRELUDE};
+pub use export::{Exported, Format, default_export_resolution, export};
+pub use measure::{FeatureStats, Measurement, WallStats, default_resolution, measure, mesh};
+pub use render::{Rendered, Section, VIEW_NAMES, View, render};

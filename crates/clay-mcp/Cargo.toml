@@ -1,0 +1,16 @@
+[package]
+name = "clay-mcp"
+description = "Clay's geometry MCP server: build, render, measure and export designs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+base64 = "0.22"
+clay-core = { path = "../clay-core" }
+rmcp = { version = "3.11", features = ["server", "macros", "transport-io"] }
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std"] }
+
+[dev-dependencies]
+serde_json = "1"

@@ -1,0 +1,482 @@
+//! Measuring a design: a mesh gives exact bounds, volume and area; rays cast inward from
+//! the surface give wall thickness; named features are measured on their own.
+
+use fidget::context::Tree;
+use fidget::eval::{BulkEvaluator, Function};
+use fidget::jit::{JitFunction, JitShape};
+use fidget::mesh::{Mesh, Octree, Settings};
+use fidget::render::ThreadPool;
+use fidget::shape::{EzShape, ShapeBulkEval, ShapeTape};
+use fidget::types::Grad;
+use nalgebra::{Matrix4, Vector3};
+use rayon::prelude::*;
+
+use crate::design::{Aabb, Design};
+
+/// Mesh a shape inside `bounds` with cells no larger than `resolution` mm (the octree's
+/// depth is capped, so very large parts get coarser cells; see [`mesh_cell`]).
+pub fn mesh(tree: &Tree, bounds: &Aabb, resolution: f32) -> Result<(Mesh, f32), String> {
+    let half = bounds.extent() / 2.0 * 1.02 + resolution;
+    let depth = mesh_depth(half, resolution);
+    let c = bounds.center();
+    let mut world_to_model = Matrix4::new_scaling(half);
+    world_to_model
+        .fixed_view_mut::<3, 1>(0, 3)
+        .copy_from(&Vector3::new(c[0], c[1], c[2]));
+    let settings = Settings {
+        depth,
+        world_to_model,
+        threads: Some(&ThreadPool::Global),
+        ..Default::default()
+    };
+    let shape = JitShape::from(tree.clone());
+    let bound = shape
+        .try_into()
+        .map_err(|_| "the shape has extra variables".to_string())?;
+    let octree = Octree::build(&bound, &settings).ok_or("meshing was cancelled")?;
+    Ok((octree.walk_dual(), mesh_cell(half, depth)))
+}
+
+/// Octree depth for cells of about `resolution` across a cube of half-side `half` (4 to
+/// 10): no larger than asked, unless one level coarser is within 10% of it (each level
+/// multiplies the work by up to 4–8).
+fn mesh_depth(half: f32, resolution: f32) -> u8 {
+    let cells = (2.0 * half / resolution.max(1e-3)).max(1.0);
+    ((cells / 1.1).log2().ceil() as u8).clamp(4, 10)
+}
+
+fn mesh_cell(half: f32, depth: u8) -> f32 {
+    2.0 * half / (1u32 << depth) as f32
+}
+
+/// The default measuring resolution for a part: about 1/250 of its largest size.
+pub fn default_resolution(bounds: &Aabb) -> f32 {
+    (bounds.extent() / 250.0).max(0.02)
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct WallStats {
+    /// Sampled surface points whose inward ray left the solid.
+    pub samples: usize,
+    pub min: f32,
+    /// Where the thinnest sample starts (on the surface).
+    pub min_at: [f32; 3],
+    pub p1: f32,
+    pub p5: f32,
+    pub median: f32,
+    /// With a threshold: the share of samples thinner than it, and up to five places
+    /// (2 mm apart or more) where they are.
+    pub below: Option<(f32, f32, Vec<[f32; 3]>)>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FeatureStats {
+    pub name: String,
+    pub bounds: Aabb,
+    pub volume: f32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Measurement {
+    /// Mesh cell size used, in mm: features smaller than this may be missed.
+    pub resolution: f32,
+    pub bounds: Aabb,
+    pub volume: f32,
+    pub area: f32,
+    pub triangles: usize,
+    pub wall: Option<WallStats>,
+    pub features: Vec<FeatureStats>,
+}
+
+/// Exact bounds, volume (mm³) and area (mm²) of a mesh.
+fn mesh_stats(mesh: &Mesh) -> Option<(Aabb, f32, f32)> {
+    let pts: Vec<[f32; 3]> = mesh.vertices.iter().map(|v| [v.x, v.y, v.z]).collect();
+    let bounds = Aabb::from_points(&pts)?;
+    let (mut volume, mut area) = (0.0f64, 0.0f64);
+    for t in &mesh.triangles {
+        let (a, b, c) = (mesh.vertices[t.x], mesh.vertices[t.y], mesh.vertices[t.z]);
+        volume += a
+            .cast::<f64>()
+            .dot(&b.cast::<f64>().cross(&c.cast::<f64>()))
+            / 6.0;
+        area += ((b - a).cross(&(c - a)).norm() / 2.0) as f64;
+    }
+    Some((bounds, volume.abs() as f32, area as f32))
+}
+
+/// Measure a design at `resolution` mm (default: [`default_resolution`]). With
+/// `min_wall`, also report where walls are thinner than it.
+pub fn measure(
+    design: &Design,
+    resolution: Option<f32>,
+    min_wall: Option<f32>,
+) -> Result<Measurement, String> {
+    let resolution = resolution.unwrap_or_else(|| default_resolution(&design.bounds));
+    let (part, cell) = mesh(&design.tree, &design.bounds, resolution)?;
+    let (bounds, volume, area) =
+        mesh_stats(&part).ok_or("the mesh is empty: the part is thinner than the resolution")?;
+    let wall = wall_thickness(
+        &design.shape(),
+        &part,
+        cell,
+        bounds.radius() * 2.0,
+        min_wall,
+    );
+    let mut features = Vec::new();
+    for f in &design.features {
+        let res = resolution.min(default_resolution(&f.bounds));
+        let (m, _) = mesh(&f.tree, &f.bounds, res)?;
+        let (bounds, volume, _) = mesh_stats(&m)
+            .ok_or_else(|| format!("feature \"{}\" is thinner than the resolution", f.name))?;
+        features.push(FeatureStats {
+            name: f.name.clone(),
+            bounds,
+            volume,
+        });
+    }
+    Ok(Measurement {
+        resolution: cell,
+        bounds,
+        volume,
+        area,
+        triangles: part.triangles.len(),
+        wall,
+        features,
+    })
+}
+
+/// At most this many surface samples for wall thickness.
+const WALL_SAMPLES: usize = 40_000;
+/// Bisection steps to find where a ray leaves the solid.
+const BISECT: usize = 10;
+
+/// Wall thickness by the ray method: from sampled points on the surface, cast a ray
+/// inward (against the normal) and measure how far it goes before leaving the solid.
+fn wall_thickness(
+    shape: &JitShape,
+    mesh: &Mesh,
+    cell: f32,
+    max_len: f32,
+    min_wall: Option<f32>,
+) -> Option<WallStats> {
+    let starts = surface_samples(mesh, WALL_SAMPLES);
+    let grad_tape = shape.ez_grad_slice_tape();
+    let float_tape = shape.ez_float_slice_tape();
+
+    let rays: Vec<Option<(Vector3<f32>, f32)>> = starts
+        .par_chunks(512)
+        .map_init(
+            || {
+                (
+                    JitShape::new_grad_slice_eval(),
+                    JitShape::new_float_slice_eval(),
+                )
+            },
+            |(grad_eval, float_eval), chunk| {
+                let dirs: Vec<Option<Vector3<f32>>> = normals(grad_eval, &grad_tape, chunk)
+                    .into_iter()
+                    .map(|n| n.map(|n| -n))
+                    .collect();
+                let mut eval = |pts: &[Vector3<f32>]| -> Vec<f32> {
+                    let xs: Vec<f32> = pts.iter().map(|p| p.x).collect();
+                    let ys: Vec<f32> = pts.iter().map(|p| p.y).collect();
+                    let zs: Vec<f32> = pts.iter().map(|p| p.z).collect();
+                    float_eval
+                        .eval(&float_tape, &xs, &ys, &zs)
+                        .map(|v| v.to_vec())
+                        .unwrap_or_else(|_| vec![f32::NAN; pts.len()])
+                };
+                let mut rays = march(chunk, &dirs, cell, max_len, &mut eval);
+                // Keep rays that leave through a face roughly opposite the one they entered
+                // (within 60°). A ray that leaves sideways started next to an edge, where
+                // the ray method reads walls as thin that aren't.
+                let exiting: Vec<usize> = (0..rays.len()).filter(|&i| rays[i].is_some()).collect();
+                let exits: Vec<Vector3<f32>> = exiting
+                    .iter()
+                    .map(|&i| {
+                        let (p, t) = rays[i].unwrap();
+                        p + dirs[i].unwrap() * t
+                    })
+                    .collect();
+                let out_normals = normals(grad_eval, &grad_tape, &exits);
+                for (k, &i) in exiting.iter().enumerate() {
+                    let opposite = out_normals[k].is_some_and(|n| n.dot(&dirs[i].unwrap()) > 0.5);
+                    if !opposite {
+                        rays[i] = None;
+                    }
+                }
+                rays
+            },
+        )
+        .flatten()
+        .collect();
+
+    let mut found: Vec<(f32, Vector3<f32>)> =
+        rays.into_iter().flatten().map(|(p, t)| (t, p)).collect();
+    if found.is_empty() {
+        return None;
+    }
+    found.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let at = |q: f32| found[((found.len() - 1) as f32 * q) as usize].0;
+    let below = min_wall.map(|limit| {
+        let thin: Vec<&(f32, Vector3<f32>)> = found.iter().filter(|(t, _)| *t < limit).collect();
+        let mut places: Vec<[f32; 3]> = Vec::new();
+        for (_, p) in &thin {
+            if places.len() == 5 {
+                break;
+            }
+            if places
+                .iter()
+                .all(|q| (Vector3::from(*q) - *p).norm() >= 2.0)
+            {
+                places.push([p.x, p.y, p.z]);
+            }
+        }
+        (limit, thin.len() as f32 / found.len() as f32, places)
+    });
+    let (min, min_p) = found[0];
+    Some(WallStats {
+        samples: found.len(),
+        min,
+        min_at: [min_p.x, min_p.y, min_p.z],
+        p1: at(0.01),
+        p5: at(0.05),
+        median: at(0.5),
+        below,
+    })
+}
+
+/// About `n` points spread evenly over the surface by area (the mesher's triangles vary
+/// a lot in size: large on flat faces, small near edges).
+fn surface_samples(mesh: &Mesh, n: usize) -> Vec<Vector3<f32>> {
+    let tri =
+        |t: &nalgebra::Vector3<usize>| (mesh.vertices[t.x], mesh.vertices[t.y], mesh.vertices[t.z]);
+    let mut cumulative = Vec::with_capacity(mesh.triangles.len());
+    let mut total = 0.0f64;
+    for t in &mesh.triangles {
+        let (a, b, c) = tri(t);
+        total += ((b - a).cross(&(c - a)).norm() / 2.0) as f64;
+        cumulative.push(total);
+    }
+    if total <= 0.0 {
+        return Vec::new();
+    }
+    (0..n)
+        .map(|k| {
+            let target = (k as f64 + 0.5) / n as f64 * total;
+            let i = cumulative
+                .partition_point(|c| *c < target)
+                .min(mesh.triangles.len() - 1);
+            let (a, b, c) = tri(&mesh.triangles[i]);
+            // A fixed, well-spread point in the triangle (from the sample's index).
+            let (mut u, mut v) = (
+                ((k as f32) * 0.618_034).fract(),
+                ((k as f32) * 0.754_878).fract(),
+            );
+            if u + v > 1.0 {
+                (u, v) = (1.0 - u, 1.0 - v);
+            }
+            a + (b - a) * u + (c - a) * v
+        })
+        .collect()
+}
+
+type GradEval = ShapeBulkEval<<JitFunction as Function>::GradSliceEval>;
+type GradTape = ShapeTape<<<JitFunction as Function>::GradSliceEval as BulkEvaluator>::Tape>;
+
+/// Unit outward normals (the field's normalised gradient) at points.
+fn normals(
+    eval: &mut GradEval,
+    tape: &GradTape,
+    pts: &[Vector3<f32>],
+) -> Vec<Option<Vector3<f32>>> {
+    if pts.is_empty() {
+        return Vec::new();
+    }
+    // Seed each axis's derivative to get the gradient.
+    let xs: Vec<Grad> = pts.iter().map(|p| Grad::new(p.x, 1.0, 0.0, 0.0)).collect();
+    let ys: Vec<Grad> = pts.iter().map(|p| Grad::new(p.y, 0.0, 1.0, 0.0)).collect();
+    let zs: Vec<Grad> = pts.iter().map(|p| Grad::new(p.z, 0.0, 0.0, 1.0)).collect();
+    match eval.eval(tape, &xs, &ys, &zs) {
+        Ok(g) => g
+            .iter()
+            .map(|g| {
+                let n = Vector3::new(g.dx, g.dy, g.dz);
+                let len = n.norm();
+                (len.is_finite() && len > 1e-6).then(|| n / len)
+            })
+            .collect(),
+        Err(_) => vec![None; pts.len()],
+    }
+}
+
+/// March each ray from its start into the solid until it leaves, then bisect the exit.
+/// Returns (start, thickness) for rays that entered and left the solid.
+fn march(
+    starts: &[Vector3<f32>],
+    dirs: &[Option<Vector3<f32>>],
+    cell: f32,
+    max_len: f32,
+    eval: &mut impl FnMut(&[Vector3<f32>]) -> Vec<f32>,
+) -> Vec<Option<(Vector3<f32>, f32)>> {
+    #[derive(Clone, Copy)]
+    enum State {
+        /// Looking for the inside, just past the start (mesh vertices sit near, not on,
+        /// the surface).
+        Entering,
+        /// Inside the solid.
+        Inside,
+        /// Left the solid between these distances.
+        Exit(f32, f32),
+        Lost,
+    }
+    let n = starts.len();
+    let min_step = cell * 0.05;
+    let mut state: Vec<State> = dirs
+        .iter()
+        .map(|d| {
+            if d.is_some() {
+                State::Entering
+            } else {
+                State::Lost
+            }
+        })
+        .collect();
+    let mut t: Vec<f32> = vec![cell * 0.02; n];
+    let mut last_in: Vec<f32> = vec![0.0; n];
+    for _ in 0..400 {
+        let active: Vec<usize> = (0..n)
+            .filter(|&i| matches!(state[i], State::Entering | State::Inside))
+            .collect();
+        if active.is_empty() {
+            break;
+        }
+        let pts: Vec<Vector3<f32>> = active
+            .iter()
+            .map(|&i| starts[i] + dirs[i].unwrap() * t[i])
+            .collect();
+        let f = eval(&pts);
+        for (k, &i) in active.iter().enumerate() {
+            let v = f[k];
+            match state[i] {
+                State::Entering if v < 0.0 => {
+                    state[i] = State::Inside;
+                    last_in[i] = t[i];
+                    t[i] += (-v / 1.2).max(min_step);
+                }
+                State::Entering if t[i] > cell * 0.6 || !v.is_finite() => state[i] = State::Lost,
+                State::Entering => t[i] += min_step,
+                State::Inside if v.is_nan() => state[i] = State::Lost,
+                State::Inside if v >= 0.0 => state[i] = State::Exit(last_in[i], t[i]),
+                State::Inside => {
+                    last_in[i] = t[i];
+                    // The field is roughly a distance (Clay's lattices are scaled to keep
+                    // their slope near 1), so step by it with a margin.
+                    t[i] += (-v / 1.2).max(min_step);
+                    if t[i] > max_len {
+                        state[i] = State::Lost;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    // Bisect every exit together.
+    let mut brackets: Vec<(usize, f32, f32)> = (0..n)
+        .filter_map(|i| match state[i] {
+            State::Exit(lo, hi) => Some((i, lo, hi)),
+            _ => None,
+        })
+        .collect();
+    for _ in 0..BISECT {
+        let pts: Vec<Vector3<f32>> = brackets
+            .iter()
+            .map(|&(i, lo, hi)| starts[i] + dirs[i].unwrap() * ((lo + hi) / 2.0))
+            .collect();
+        let f = eval(&pts);
+        for (b, v) in brackets.iter_mut().zip(f) {
+            let mid = (b.1 + b.2) / 2.0;
+            if v < 0.0 {
+                b.1 = mid;
+            } else {
+                b.2 = mid;
+            }
+        }
+    }
+    let mut out = vec![None; n];
+    for (i, lo, hi) in brackets {
+        out[i] = Some((starts[i], (lo + hi) / 2.0));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[track_caller]
+    fn close(a: f32, b: f32, tol: f32) {
+        assert!((a - b).abs() <= tol, "{a} vs {b} (±{tol})");
+    }
+
+    #[test]
+    fn a_plate_has_exact_size_volume_and_wall() {
+        let d = Design::build("cuboid([0, 0, 0], [40, 20, 3])").unwrap();
+        let m = measure(&d, Some(0.2), Some(2.0)).unwrap();
+        close(m.bounds.min[0], 0.0, 0.01);
+        close(m.bounds.max[0], 40.0, 0.01);
+        close(m.bounds.max[2], 3.0, 0.01);
+        close(m.volume, 2400.0, 2.0);
+        // Within 1%: the mesh tessellates the sharp edges.
+        close(m.area, 2.0 * (800.0 + 120.0 + 60.0), 20.0);
+        let w = m.wall.unwrap();
+        // Through the plate it's 3 mm; edge samples see 20 or 40 mm.
+        close(w.min, 3.0, 0.05);
+        close(w.median, 3.0, 0.05);
+        assert_eq!(w.below.unwrap().1, 0.0);
+    }
+
+    #[test]
+    fn features_are_measured_exactly() {
+        let d = Design::build(
+            r#"let h = feature("hole", hole([12.5, 7], 6.6, -1, 7));
+               difference(cuboid([0, 0, 0], [30, 14, 6]), h)"#,
+        )
+        .unwrap();
+        let m = measure(&d, None, None).unwrap();
+        let h = &m.features[0];
+        assert_eq!(h.name, "hole");
+        close(h.bounds.center()[0], 12.5, 0.02);
+        close(h.bounds.center()[1], 7.0, 0.02);
+        close(h.bounds.size()[0], 6.6, 0.03);
+    }
+
+    #[test]
+    fn gyroid_walls_come_out_near_what_was_asked() {
+        let d =
+            Design::build("intersection(cuboid([0, 0, 0], [24, 24, 24]), gyroid(8, 0.8))").unwrap();
+        let m = measure(&d, Some(0.15), Some(0.6)).unwrap();
+        let w = m.wall.unwrap();
+        close(w.median, 0.8, 0.08);
+        assert!(w.p5 > 0.6, "{w:?}");
+        // Thinner spots exist only where the cube's faces cut the sheets at an angle,
+        // leaving knife edges (inside an `infill`, the skin covers them).
+        let on_a_cut = |p: &[f32; 3]| p.iter().any(|v| v.abs() < 0.05 || (v - 24.0).abs() < 0.05);
+        assert!(w.below.as_ref().unwrap().2.iter().all(on_a_cut), "{w:?}");
+    }
+
+    #[test]
+    fn thin_spots_are_found() {
+        // A 10 mm block with a 0.5 mm fin on top.
+        let d = Design::build(
+            "union(cuboid([0, 0, 0], [10, 10, 10]), cuboid([4.75, 0, 10], [5.25, 10, 14]))",
+        )
+        .unwrap();
+        let m = measure(&d, Some(0.05), Some(0.8)).unwrap();
+        let w = m.wall.unwrap();
+        close(w.min, 0.5, 0.03);
+        let (_, share, places) = w.below.unwrap();
+        assert!(share > 0.0 && !places.is_empty());
+        assert!(places.iter().all(|p| p[2] >= 9.9), "{places:?}");
+    }
+}
