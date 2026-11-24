@@ -1,0 +1,15 @@
+[package]
+name = "clay-tasks"
+description = "Test design tasks for Clay's agent loop, and clay-check to score a design"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "clay-check"
+path = "src/main.rs"
+
+[dependencies]
+clay-core = { path = "../clay-core" }
+serde = { version = "1", features = ["derive"] }
+toml = "1"

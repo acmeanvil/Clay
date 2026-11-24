@@ -1,0 +1,56 @@
+id = "enclosure"
+title = "An open-top enclosure with a cable hole"
+brief = """
+Design an open-top box (an enclosure without its lid):
+
+- Outside: 80 mm in X, 50 mm in Y, 30 mm tall in Z, with its lower corner at the origin.
+- Walls and floor 2.0 mm thick; open at the top.
+- The four vertical outside edges rounded to a 3 mm radius.
+- An 8 mm round cable hole straight through the front wall (the wall at Y = 0), centered at
+  X = 40, Z = 15, running along Y. Name the hole `cable_hole` with `feature()`.
+- Solid walls (no lattice).
+"""
+resolution = 0.2
+
+[[checks]]
+kind = "size"
+size = [80, 50, 30]
+tol = 0.1
+
+[[checks]]
+kind = "feature"
+name = "cable_hole"
+axes = "xz"
+center = [40, 15]
+size = [8, 8]
+tol = 0.05
+
+[[checks]]
+kind = "outside"
+what = "the cavity and the open top"
+points = [[40, 25, 15], [40, 25, 2.5], [40, 25, 29.5], [3, 25, 29.5], [77, 47, 20], [40, 25, 30.5]]
+
+[[checks]]
+kind = "outside"
+what = "the cable hole"
+points = [[40, 1, 15], [40, 1, 18.5], [36.5, 1, 15], [43.5, 1, 15]]
+
+[[checks]]
+kind = "inside"
+what = "the walls and floor"
+points = [[1, 25, 15], [79, 25, 15], [40, 49, 15], [20, 1, 15], [40, 1, 20], [40, 25, 1], [10, 10, 1], [1, 25, 29.5]]
+
+[[checks]]
+kind = "outside"
+what = "the rounded vertical edges"
+points = [[0.3, 0.3, 15], [79.7, 0.3, 15], [0.3, 49.7, 15], [79.7, 49.7, 15]]
+
+[[checks]]
+kind = "volume"
+min = 21000
+max = 22300
+
+[[checks]]
+kind = "wall"
+min = 1.9
+max_share = 0.005

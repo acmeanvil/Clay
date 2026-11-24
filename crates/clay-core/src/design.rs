@@ -160,6 +160,25 @@ impl Design {
         JitShape::from(self.tree.clone())
     }
 
+    /// The field at each point: negative inside the part, positive outside.
+    pub fn eval(&self, points: &[[f32; 3]]) -> Vec<f32> {
+        use fidget::shape::EzShape;
+        let shape = self.shape();
+        let tape = shape.ez_float_slice_tape();
+        let mut eval = JitShape::new_float_slice_eval();
+        let mut out = Vec::with_capacity(points.len());
+        for chunk in points.chunks(4096) {
+            let xs: Vec<f32> = chunk.iter().map(|p| p[0]).collect();
+            let ys: Vec<f32> = chunk.iter().map(|p| p[1]).collect();
+            let zs: Vec<f32> = chunk.iter().map(|p| p[2]).collect();
+            match eval.eval(&tape, &xs, &ys, &zs) {
+                Ok(v) => out.extend_from_slice(v),
+                Err(_) => out.extend(std::iter::repeat_n(f32::NAN, chunk.len())),
+            }
+        }
+        out
+    }
+
     pub fn feature(&self, name: &str) -> Option<&Feature> {
         self.features.iter().find(|f| f.name == name)
     }
@@ -266,6 +285,13 @@ mod tests {
         // Degrees: a 90° turn about Z takes +X to +Y.
         let d = Design::build("rotate_z(cuboid([5, -1, -1], [7, 1, 1]), 90)").unwrap();
         assert!(d.bounds.center()[1] > 4.0, "{}", d.bounds);
+    }
+
+    #[test]
+    fn eval_tells_inside_from_outside() {
+        let d = Design::build("sphere(5)").unwrap();
+        let v = d.eval(&[[0.0, 0.0, 0.0], [10.0, 0.0, 0.0]]);
+        assert!(near(v[0], -5.0, 1e-4) && near(v[1], 5.0, 1e-4), "{v:?}");
     }
 
     #[test]

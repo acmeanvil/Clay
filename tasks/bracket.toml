@@ -1,0 +1,76 @@
+id = "bracket"
+title = "A lightweight L bracket"
+brief = """
+Design an L-shaped mounting bracket to be 3D printed:
+
+- Base plate: 60 mm in X, 40 mm in Y, 6 mm thick in Z, with its lower corner at the origin.
+- Upright plate: the full 60 mm wide, 6 mm thick at the back of the base (Y from 34 to 40),
+  rising to Z = 40.
+- Two M6 clearance holes, 6.6 mm in diameter, straight through the base at X, Y = (15, 17)
+  and (45, 17). Name them `hole_1` and `hole_2` with `feature()`.
+- Lightweight: a gyroid lattice inside both plates, under a solid skin 1.0 to 1.5 mm thick.
+  The skin must also line the hole bores.
+- Every wall at least 0.8 mm thick, for printing.
+- Edges may be rounded by up to 1.5 mm.
+"""
+
+[[checks]]
+kind = "size"
+size = [60, 40, 40]
+tol = 0.1
+
+[[checks]]
+kind = "feature"
+name = "hole_1"
+center = [15, 17]
+size = [6.6, 6.6]
+tol = 0.05
+
+[[checks]]
+kind = "feature"
+name = "hole_2"
+center = [45, 17]
+size = [6.6, 6.6]
+tol = 0.05
+
+[[checks]]
+kind = "outside"
+what = "the hole bores"
+points = [[15, 17, 0.5], [15, 17, 3], [15, 17, 5.5], [45, 17, 3], [17.5, 17, 3], [45, 14.5, 3]]
+
+[[checks]]
+kind = "inside"
+what = "the skin lining the bores (0.9 mm in)"
+points = [
+  [19.2, 17, 3], [10.8, 17, 3], [15, 21.2, 3], [15, 12.8, 3],
+  [49.2, 17, 3], [40.8, 17, 3], [45, 21.2, 3], [45, 12.8, 3],
+]
+
+[[checks]]
+kind = "inside"
+what = "the outer skin (0.9 mm in)"
+points = [
+  [30, 20, 0.9], [30, 20, 5.1], [0.9, 20, 3], [59.1, 20, 3], [30, 0.9, 3],
+  [30, 37, 39.1], [30, 34.9, 20], [30, 39.1, 20], [0.9, 37, 20], [59.1, 37, 20],
+]
+
+[[checks]]
+kind = "fill"
+what = "the base's core (a lattice, not solid or hollow)"
+lower = [5, 5, 2]
+upper = [55, 30, 4]
+min = 0.1
+max = 0.8
+
+[[checks]]
+kind = "fill"
+what = "the upright's core"
+lower = [5, 35.6, 10]
+upper = [55, 38.4, 35]
+min = 0.1
+max = 0.8
+
+[[checks]]
+kind = "wall"
+min = 0.8
+max_share = 0.01

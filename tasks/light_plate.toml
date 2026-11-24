@@ -1,0 +1,78 @@
+id = "light_plate"
+title = "A lightened mounting plate"
+brief = """
+Design a mounting plate to be 3D printed, as light as the rules below allow:
+
+- 100 mm in X, 60 mm in Y, 8 mm thick in Z, with its lower corner at the origin.
+- Four M4 clearance holes, 4.5 mm in diameter, straight through, centered 6 mm in from each
+  edge: at X, Y = (6, 6), (94, 6), (6, 54) and (94, 54). Name them `hole_1` to `hole_4` in
+  that order with `feature()`.
+- Solid skins at least 1.0 mm thick on all faces, lining the holes too; any lattice you like
+  inside.
+- Every wall at least 1.0 mm thick.
+- Volume at most 26,000 mm³ (a solid plate is about 47,500 mm³).
+"""
+
+[[checks]]
+kind = "size"
+size = [100, 60, 8]
+tol = 0.1
+
+[[checks]]
+kind = "feature"
+name = "hole_1"
+center = [6, 6]
+size = [4.5, 4.5]
+tol = 0.05
+
+[[checks]]
+kind = "feature"
+name = "hole_2"
+center = [94, 6]
+size = [4.5, 4.5]
+tol = 0.05
+
+[[checks]]
+kind = "feature"
+name = "hole_3"
+center = [6, 54]
+size = [4.5, 4.5]
+tol = 0.05
+
+[[checks]]
+kind = "feature"
+name = "hole_4"
+center = [94, 54]
+size = [4.5, 4.5]
+tol = 0.05
+
+[[checks]]
+kind = "outside"
+what = "the holes"
+points = [[6, 6, 4], [94, 6, 4], [6, 54, 4], [94, 54, 4], [7.8, 6, 1], [94, 52.2, 7]]
+
+[[checks]]
+kind = "inside"
+what = "the skins (0.9 mm in)"
+points = [
+  [30, 30, 0.9], [70, 20, 0.9], [30, 30, 7.1], [70, 40, 7.1],
+  [0.9, 30, 4], [99.1, 30, 4], [50, 0.9, 4], [50, 59.1, 4],
+  [9.15, 6, 4], [90.85, 6, 4], [6, 50.85, 4],
+]
+
+[[checks]]
+kind = "fill"
+what = "the core (lightened)"
+lower = [12, 12, 2]
+upper = [88, 48, 6]
+min = 0.05
+max = 0.7
+
+[[checks]]
+kind = "volume"
+max = 26000
+
+[[checks]]
+kind = "wall"
+min = 1.0
+max_share = 0.01

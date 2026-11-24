@@ -3,8 +3,8 @@
 **AI-assisted CAD that combines implicit (field-based) and explicit (B-rep) design, with
 simulation in the loop.**
 
-> **Status: milestone 1 in progress.** The geometry MCP server works (implicit geometry
-> only, no Open CASCADE yet); the test design tasks are next. Most of this README describes
+> **Status: milestone 1 in progress.** The geometry MCP server and the test design tasks
+> work (implicit geometry only, no Open CASCADE yet); a live run with an agent is next. Most of this README describes
 > what Clay is intended to be, and may change as the prototypes progress.
 
 ## What Clay is meant to be
@@ -72,8 +72,8 @@ GUI work.
 
 ## Try it
 
-Clay is a Rust workspace: `clay-core` (the geometry, on [Fidget](https://github.com/mkeeter/fidget))
-and `clay-mcp` (the MCP server, over stdio). It needs Rust from [rustup](https://rustup.rs).
+Clay is a Rust workspace: `clay-core` (the geometry, on [Fidget](https://github.com/mkeeter/fidget)),
+`clay-mcp` (the MCP server, over stdio) and `clay-tasks` (the test design tasks' checker). It needs Rust from [rustup](https://rustup.rs).
 
 ```sh
 cargo build --release                         # target/release/clay-mcp
@@ -100,6 +100,9 @@ To give it to an agent in looking_glass, add it to `~/.config/looking-glass/conf
 name = "clay"
 command = "/path/to/Clay/target/release/clay-mcp"
 ```
+
+[Test design tasks](tasks/README.md) give an agent a brief and score the script it ends with
+(`clay-check`).
 
 Exports are written relative to the folder the agent's session runs in. Renders reach the
 model as images with lg-agent's Claude, OpenAI and Google models (looking_glass ADR-0005).

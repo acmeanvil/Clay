@@ -1,0 +1,42 @@
+id = "spacer"
+title = "A round spacer"
+brief = """
+Design a round spacer for an M6 bolt:
+
+- Outside diameter 12 mm, height 10 mm, standing on Z = 0, centered on the Z axis.
+- A 6.4 mm bore straight through, on the same axis. Name the bore `bore` with `feature()`.
+- Solid (no lattice).
+"""
+
+[[checks]]
+kind = "size"
+size = [12, 12, 10]
+tol = 0.05
+
+[[checks]]
+kind = "bounds"
+min = [-6, -6, 0]
+max = [6, 6, 10]
+tol = 0.05
+
+[[checks]]
+kind = "feature"
+name = "bore"
+center = [0, 0]
+size = [6.4, 6.4]
+tol = 0.05
+
+[[checks]]
+kind = "outside"
+what = "the bore"
+points = [[0, 0, 0.5], [0, 0, 5], [0, 0, 9.5], [3.0, 0, 5], [0, -3.0, 5]]
+
+[[checks]]
+kind = "inside"
+what = "the ring"
+points = [[4.5, 0, 5], [-4.5, 0, 5], [0, 4.5, 5], [0, -4.5, 5], [3.5, 0, 0.5], [0, 5.5, 9.5]]
+
+[[checks]]
+kind = "volume"
+min = 793
+max = 826
