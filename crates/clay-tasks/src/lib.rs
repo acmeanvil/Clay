@@ -408,8 +408,8 @@ fn check_one(c: &Check, d: &Design, m: &Measurement) -> Outcome {
     }
 }
 
-/// Default measuring tolerance for `wall` checks, in mm.
-const WALL_TOL: f32 = 0.02;
+/// Default measuring tolerance for `wall` checks, in mm: the same as `measure` allows.
+const WALL_TOL: f32 = clay_core::WALL_TOLERANCE;
 
 /// Samples per axis for `fill`.
 const FILL_SAMPLES: usize = 32;

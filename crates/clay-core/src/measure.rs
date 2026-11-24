@@ -104,6 +104,10 @@ fn mesh_stats(mesh: &Mesh) -> Option<(Aabb, f32, f32)> {
     Some((bounds, volume.abs() as f32, area as f32))
 }
 
+/// How far a measured wall may fall short of what was built before it counts as thinner,
+/// in mm: a wall built at exactly 1.0 mm measures about 0.995 mm in places.
+pub const WALL_TOLERANCE: f32 = 0.02;
+
 /// Measure a design at `resolution` mm (default: [`default_resolution`]). With
 /// `min_wall`, also report where walls are thinner than it.
 pub fn measure(

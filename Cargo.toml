@@ -17,3 +17,8 @@ serde_json = "1"
 # tests are otherwise very slow.
 [profile.dev.package."*"]
 opt-level = 2
+
+# Measuring and checking spend their time in clay-core's own loops (wall rays, sampling);
+# unoptimized, the task tests take tens of minutes instead of two.
+[profile.dev.package.clay-core]
+opt-level = 2

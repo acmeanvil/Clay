@@ -93,7 +93,7 @@ struct MeasureRequest {
     /// halving it makes measuring 4 to 8 times slower.
     resolution: Option<f32>,
     /// A minimum wall thickness in mm to check against: reports how much of the surface is
-    /// thinner, and where.
+    /// thinner, and where. Readings up to 0.02 mm short count as measuring error.
     min_wall: Option<f32>,
 }
 
@@ -307,7 +307,9 @@ impl Clay {
         if res.is_some_and(|r| r.is_nan() || r <= 0.0) {
             return fail("resolution must be a positive number of mm");
         }
-        let measured = match blocking(move || clay_core::measure(&d, res, min_wall)).await {
+        // Same rule as clay-check: a few hundredths short of the minimum is measuring error.
+        let limit = min_wall.map(|w| w - clay_core::WALL_TOLERANCE);
+        let measured = match blocking(move || clay_core::measure(&d, res, limit)).await {
             Ok(m) => m,
             Err(e) => return fail(e),
         };
@@ -340,13 +342,21 @@ impl Clay {
                     w.p5,
                     w.median
                 ));
-                if let Some((limit, share, places)) = &w.below {
+                if let (Some(asked), Some((_, share, places))) = (min_wall, &w.below) {
+                    let tol = clay_core::WALL_TOLERANCE;
                     if *share == 0.0 {
-                        t.push_str(&format!("nothing is thinner than {limit} mm\n"));
-                    } else {
                         t.push_str(&format!(
-                            "thinner than {limit} mm: {:.1}% of the surface, around {}\n",
-                            share * 100.0,
+                            "nothing is thinner than {asked} mm (allowing {tol} mm measuring error)\n"
+                        ));
+                    } else {
+                        let share = if *share < 0.001 {
+                            "isolated spots (under 0.1% of the surface)".to_string()
+                        } else {
+                            format!("{:.1}% of the surface", share * 100.0)
+                        };
+                        t.push_str(&format!(
+                            "thinner than {asked} mm (by more than {tol} mm measuring error): \
+                             {share}, around {}\n",
                             places.iter().map(|p| v3(*p)).collect::<Vec<_>>().join(", ")
                         ));
                     }

@@ -217,3 +217,25 @@ fn errors_come_back_as_tool_errors() {
     let (err, text, _) = s.call("export", json!({"design": "d1", "path": "part.step"}));
     assert!(err && text.contains(".stl or .3mf"), "{text}");
 }
+
+#[test]
+fn a_wall_built_at_the_minimum_is_not_reported_thin() {
+    // Measured walls come out a few thousandths short; clay-check allows for that, and
+    // `measure` must say the same, or agents thicken walls that already pass.
+    let mut s = Server::start(&std::env::temp_dir());
+    let (err, text, _) = s.call(
+        "build",
+        json!({"script": "infill(cuboid([0, 0, 0], [40, 30, 8]), gyroid(18, 1.25), 1.0)"}),
+    );
+    assert!(!err, "{text}");
+    let (err, text, _) = s.call(
+        "measure",
+        json!({"design": "d1", "resolution": 0.25, "min_wall": 1.0}),
+    );
+    assert!(!err, "{text}");
+    // At most a few spots where the lattice meets the skin, never a share of the surface.
+    assert!(
+        text.contains("nothing is thinner than 1 mm") || text.contains("isolated spots"),
+        "{text}"
+    );
+}
