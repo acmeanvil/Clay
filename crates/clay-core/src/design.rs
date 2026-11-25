@@ -137,9 +137,13 @@ impl Design {
     pub fn build(script: &str) -> Result<Design, BuildError> {
         let named = Arc::new(Mutex::new(Vec::<(String, Tree)>::new()));
         let engine = engine(named.clone());
-        let value: rhai::Dynamic = engine
-            .eval(script)
-            .map_err(|e| BuildError::Script(e.to_string()))?;
+        let value: rhai::Dynamic = engine.eval(script).map_err(|e| match *e {
+            rhai::EvalAltResult::ErrorTerminated(_, pos) => BuildError::Script(format!(
+                "the script ran for over {} s and was stopped ({pos}): is a loop endless?",
+                SCRIPT_TIME_LIMIT.as_secs()
+            )),
+            e => BuildError::Script(e.to_string()),
+        })?;
         let type_name = value.type_name().to_string();
         let tree = value
             .try_cast::<Tree>()
@@ -188,9 +192,19 @@ impl Design {
     }
 }
 
+/// How long a design script may run before it's stopped.
+const SCRIPT_TIME_LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
+
 /// Fidget's Rhai engine, plus `feature()` and Clay's prelude.
 fn engine(named: Arc<Mutex<Vec<(String, Tree)>>>) -> rhai::Engine {
     let mut engine = fidget::rhai::engine();
+    // Fidget stops scripts after 50,000 steps, which a lattice of a few hundred struts
+    // already exceeds. Stop endless loops by time instead.
+    let start = std::time::Instant::now();
+    engine.on_progress(move |count| {
+        (count % 1024 == 0 && start.elapsed() > SCRIPT_TIME_LIMIT)
+            .then(|| "script runtime exceeded".into())
+    });
     engine.register_fn(
         "feature",
         move |name: rhai::ImmutableString, shape: Tree| -> Tree {
@@ -313,6 +327,14 @@ mod tests {
         assert!(matches!(e, BuildError::Empty(_)), "{e}");
         let e = Design::build("cylinder([0, 0], 5, 10, 0)").err().unwrap();
         assert!(e.to_string().contains("high to low"), "{e}");
+    }
+
+    #[test]
+    fn long_scripts_are_not_cut_short() {
+        // Fidget's engine stopped scripts after 50,000 steps: about 400 lattice struts.
+        let d = Design::build("let s = sphere(1); let n = 0; for i in 0..40000 { n += i % 3; } s")
+            .unwrap();
+        assert!(d.bounds.max[0] > 0.9);
     }
 
     #[test]
