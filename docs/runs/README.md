@@ -9,5 +9,6 @@ separate commits, which the note names.
 | --- | --- | --- |
 | [First run](2026-11-24-first-run.md) | not recorded | not recorded; findings only |
 | [Second run](2026-11-24-second-run.md) | Claude Code (headless), Opus 5.5 | 5 of 5 passed |
+| [Third run](2026-11-25-third-run.md) | Claude Code (headless), Opus 5.5, three attempts | 24 of 24 passed (8 tasks) |
 
 How to do a run: the `clay-live-run` skill (`.claude/skills/clay-live-run/SKILL.md`).

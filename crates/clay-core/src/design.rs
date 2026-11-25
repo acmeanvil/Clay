@@ -142,6 +142,19 @@ impl Design {
                 "the script ran for over {} s and was stopped ({pos}): is a loop endless?",
                 SCRIPT_TIME_LIMIT.as_secs()
             )),
+            // Fidget's `union` and `intersection` take an array, or up to 8 shapes as
+            // separate arguments; more than 8 was "Function not found" with no reason.
+            rhai::EvalAltResult::ErrorFunctionNotFound(ref sig, pos)
+                if ["union (", "intersection ("]
+                    .iter()
+                    .any(|f| sig.starts_with(f)) =>
+            {
+                let name = sig.split(' ').next().unwrap_or("union");
+                BuildError::Script(format!(
+                    "{name} takes 2 to 8 shapes, or one array of any number: \
+                     `{name}([a, b, c, …])` ({pos})"
+                ))
+            }
             e => BuildError::Script(e.to_string()),
         })?;
         let type_name = value.type_name().to_string();
@@ -327,6 +340,13 @@ mod tests {
         assert!(matches!(e, BuildError::Empty(_)), "{e}");
         let e = Design::build("cylinder([0, 0], 5, 10, 0)").err().unwrap();
         assert!(e.to_string().contains("high to low"), "{e}");
+        // Two of three agents in the third live run passed `union` 13 shapes.
+        let e = Design::build("let a = sphere(1); union(a, a, a, a, a, a, a, a, a)")
+            .err()
+            .unwrap();
+        assert!(e.to_string().contains("one array of any number"), "{e}");
+        let d = Design::build("let s = []; for i in 0..13 { s.push(sphere(1)); } union(s)");
+        assert!(d.is_ok());
     }
 
     #[test]
