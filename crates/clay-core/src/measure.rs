@@ -492,4 +492,31 @@ mod tests {
         assert!(share > 0.0 && !places.is_empty());
         assert!(places.iter().all(|p| p[2] >= 9.9), "{places:?}");
     }
+
+    #[test]
+    fn scaling_keeps_walls_as_thick_as_asked() {
+        // Fidget's own `scale` left the field's distances unscaled, so these shells came out
+        // 0.75 mm (squashed or halved) or 3 mm (doubled) instead of 1.5.
+        for (script, exact) in [
+            ("shell(scale(sphere(20), 0.5), 1.5)", true),
+            ("shell(scale(sphere(5), 2), 1.5)", true),
+            ("shell(scale(sphere(10), [0.5, 1, 1]), 1.5)", false),
+        ] {
+            let d = Design::build(script).unwrap();
+            let w = measure(&d, Some(0.2), Some(1.5)).unwrap().wall.unwrap();
+            assert!(w.min > 1.45, "{script}: {w:?}");
+            if exact {
+                close(w.median, 1.5, 0.03);
+            }
+        }
+    }
+
+    #[test]
+    fn scaling_by_a_negative_factor_mirrors() {
+        let d = Design::build("scale(cuboid([1, 0, 0], [5, 4, 4]), [-1, 1, 1])").unwrap();
+        let m = measure(&d, Some(0.2), None).unwrap();
+        close(m.bounds.min[0], -5.0, 0.02);
+        close(m.bounds.max[0], -1.0, 0.02);
+        close(m.volume, 64.0, 0.5);
+    }
 }

@@ -110,7 +110,11 @@ impl fmt::Display for BuildError {
                 f,
                 "the script's last expression is a {t}, not a shape; end the script with the part"
             ),
-            BuildError::Empty(what) => write!(f, "{what} is empty: it has no inside anywhere"),
+            BuildError::Empty(what) => write!(
+                f,
+                "{what} is empty: it has no inside anywhere (is a height range given high to \
+                 low, or does a `difference` cut away everything?)"
+            ),
             BuildError::Unbounded(what) => write!(
                 f,
                 "{what} reaches past ±{} mm, so it has no finite size; a lattice or a half-space \
@@ -307,5 +311,21 @@ mod tests {
             .err()
             .unwrap();
         assert!(matches!(e, BuildError::Empty(_)), "{e}");
+        let e = Design::build("cylinder([0, 0], 5, 10, 0)").err().unwrap();
+        assert!(e.to_string().contains("high to low"), "{e}");
+    }
+
+    #[test]
+    fn lattices_too_thick_to_be_lattices_are_refused() {
+        // They would fill the part almost solid, and `infill` would say nothing.
+        for script in ["gyroid(8, 2.1)", "schwarz_p(8, 4.1)"] {
+            let e = Design::build(&format!("infill(sphere(20), {script}, 1)"))
+                .err()
+                .unwrap();
+            assert!(e.to_string().contains("almost solid"), "{script}: {e}");
+        }
+        for script in ["gyroid(8, 2)", "schwarz_p(8, 4)"] {
+            Design::build(&format!("infill(sphere(20), {script}, 1)")).unwrap();
+        }
     }
 }

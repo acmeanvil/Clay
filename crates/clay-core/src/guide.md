@@ -40,7 +40,9 @@ with `difference`. Make it run past the faces it goes through (e.g. `-1` to `thi
 
 `gyroid(cell, wall)` and `schwarz_p(cell, wall)` fill **all of space** with a sheet lattice:
 unit cell `cell`, sheet thickness about `wall`. The gyroid's wall is within about ±13% of the
-value asked for; Schwarz P varies more (±30%). Never return a lattice on its own:
+value asked for; Schwarz P varies more (±30%). A thicker wall makes a denser lattice: a gyroid
+wall of a tenth of the cell is about 25% solid, a quarter about 75%, and anything thicker
+is refused (over half the cell for Schwarz P). Never return a lattice on its own:
 
 - `infill(part, gyroid(8, 0.8), 1.2)`: the part with a 1.2 mm skin and gyroid inside.
 - `intersection(part, gyroid(8, 0.8))`: the lattice clipped to the part, no skin.
@@ -49,11 +51,17 @@ value asked for; Schwarz P varies more (±30%). Never return a lattice on its ow
 `infill(difference(body, holes), lattice, skin)`. Cutting after `infill` leaves the lattice
 exposed inside the hole.
 
+**`infill` needs room inside.** Where the part is thinner than twice the skin, it is all
+skin: a solid plate, with no error. Leave space for at least a cell of lattice, and check
+with a section render.
+
 ## Moving
 
 `move(shape, [dx, dy, dz])`; `rotate_x(shape, degrees)`, `rotate_y`, `rotate_z` (about the
-origin, or `rotate_z(#{ shape: s, angle: 30, center: [x, y, z] })`); `scale(shape, [sx, sy, sz])`;
-`reflect_x(shape)` (mirror in the plane x = 0). `PI`, `sin`, `cos`, `abs`, `min`, `max`,
+origin, or `rotate_z(#{ shape: s, angle: 30, center: [x, y, z] })`); `scale(shape, [sx, sy, sz])`
+or `scale(shape, s)`, about the origin; `reflect_x(shape)` (mirror in the plane x = 0).
+After unequal scaling, skins, shells and offsets come out thicker than asked along the
+stretched axes (never thinner): build to size where wall thickness matters. `PI`, `sin`, `cos`, `abs`, `min`, `max`,
 `sqrt` and `square` work on numbers and on fields.
 
 ## Named features

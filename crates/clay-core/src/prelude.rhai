@@ -34,6 +34,12 @@ fn rounded_box(lower, upper, radius) {
 /// about `wall` (within about ±13%; check with `measure`). Intersect it with a
 /// solid, or use `infill`.
 fn gyroid(cell, wall) {
+    // Measured: a quarter of the cell is 75% solid, 0.28 is 88%, and from cell / π (the
+    // sheet |g| < 0.75 k wall reaching |g|'s peak of 1.5) it fills all space. Past a
+    // quarter, `infill` would quietly give an almost solid part.
+    if wall > 0.25 * cell {
+        throw `gyroid(${cell}, ${wall}): the wall is over a quarter of the ${cell} mm cell, so the lattice would be almost solid; use a thinner wall or a larger cell`;
+    }
     let k = 2.0 * PI / cell;
     let g = sin(x * k) * cos(y * k) + sin(y * k) * cos(z * k) + sin(z * k) * cos(x * k);
     abs(g) / (1.5 * k) - wall / 2.0
@@ -42,9 +48,31 @@ fn gyroid(cell, wall) {
 /// A Schwarz P sheet lattice filling all space: unit cell `cell`, sheet
 /// thickness about `wall` (it varies more than the gyroid's, about ±30%).
 fn schwarz_p(cell, wall) {
+    // Measured: half the cell is 88% solid, 0.6 is 97%.
+    if wall > 0.5 * cell {
+        throw `schwarz_p(${cell}, ${wall}): the wall is over half the ${cell} mm cell, so the lattice would be almost solid; use a thinner wall or a larger cell`;
+    }
     let k = 2.0 * PI / cell;
     let g = cos(x * k) + cos(y * k) + cos(z * k);
     abs(g) / (1.3 * k) - wall / 2.0
+}
+
+/// Scale a shape by `factors`: one number, or [sx, sy] or [sx, sy, sz] (a negative factor
+/// also mirrors). Replaces Fidget's `scale`, which moves the surface but not the field's
+/// distances: after it, `shell`, `infill` and `offset` came out `factor` times as thick
+/// (half as thick after scaling by 0.5). Here the field is multiplied by the smallest
+/// factor, which is exact for uniform scaling. Unequal factors make walls taken from the
+/// result thicker than asked along the stretched axes, never thinner.
+fn scale(shape, factors) {
+    let f = if type_of(factors) == "array" { factors } else { [factors, factors, factors] };
+    let sx = f[0] * 1.0;
+    let sy = f[1] * 1.0;
+    let sz = if f.len() > 2 { f[2] * 1.0 } else { 1.0 };
+    if sx == 0.0 || sy == 0.0 || sz == 0.0 {
+        throw "scale: a factor of 0 flattens the shape";
+    }
+    let smallest = min(abs(sx), min(abs(sy), abs(sz)));
+    remap(shape, x / sx, y / sy, z / sz) * smallest
 }
 
 /// Hollow a solid inward, leaving a skin `wall` thick.
