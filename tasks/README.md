@@ -12,6 +12,9 @@ decide pass or fail from the script the agent ends with.
 | [`light_plate`](light_plate.toml) | a volume band reached only by measuring: lattice cell, lattice wall and skin against a minimum wall |
 | [`enclosure`](enclosure.toml) | a hole along Y (the agent must rotate `hole`), rounded corners without thin walls |
 | [`lattice_cube`](lattice_cube.toml) | a volume band with the cell size fixed: the agent must measure and tune the lattice wall |
+| [`cooling_insert`](cooling_insert.toml) | conformal cooling: two channels that follow a curved face at constant depth, and a minimum wall to the outside |
+| [`beam_panel`](beam_panel.toml) | a BCC beam lattice of 288 struts between face sheets, with the strut diameter tuned to a volume band (slow to measure) |
+| [`motor_plate`](motor_plate.toml) | lightening a part too thin for a lattice: the agent must cut windows, keeping rings round the holes and a border |
 
 ## Running a task with an agent
 
@@ -43,4 +46,6 @@ appears in it. (In the first live run, the guide's worked example was the bracke
 Some of these mistakes are ones made while writing the tasks: cutting holes after the
 infill, asking for a lattice wall at exactly the minimum (its natural variation then goes
 below it), square cavity corners inside rounded outer edges, and hitting a volume band by
-changing a lattice cell the brief fixed.
+changing a lattice cell the brief fixed. The later tasks add straight-drilled cooling
+channels where they must follow a curve, a sheet lattice where beams were asked for, and
+`infill` on a plate too thin to hold it.

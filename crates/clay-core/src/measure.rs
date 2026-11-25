@@ -32,10 +32,121 @@ pub fn mesh(tree: &Tree, bounds: &Aabb, resolution: f32) -> Result<(Mesh, f32), 
     };
     let shape = JitShape::from(tree.clone());
     let bound = shape
+        .clone()
         .try_into()
         .map_err(|_| "the shape has extra variables".to_string())?;
     let octree = Octree::build(&bound, &settings).ok_or("meshing was cancelled")?;
-    Ok((octree.walk_dual(), mesh_cell(half, depth)))
+    let cell = mesh_cell(half, depth);
+    let mut m = octree.walk_dual();
+    repair_stray_vertices(&shape, &mut m, cell);
+    Ok((m, cell))
+}
+
+/// For each point, its estimated distance to the surface (the field over its gradient's
+/// length) and the Newton step onto it. Points where the field can't say get (0, 0).
+fn surface_offsets(tape: &GradTape, pts: &[Vector3<f32>]) -> Vec<(f32, Vector3<f32>)> {
+    pts.par_chunks(4096)
+        .map_init(JitShape::new_grad_slice_eval, |eval, chunk| {
+            let xs: Vec<Grad> = chunk
+                .iter()
+                .map(|p| Grad::new(p.x, 1.0, 0.0, 0.0))
+                .collect();
+            let ys: Vec<Grad> = chunk
+                .iter()
+                .map(|p| Grad::new(p.y, 0.0, 1.0, 0.0))
+                .collect();
+            let zs: Vec<Grad> = chunk
+                .iter()
+                .map(|p| Grad::new(p.z, 0.0, 0.0, 1.0))
+                .collect();
+            match eval.eval(tape, &xs, &ys, &zs) {
+                Ok(g) => g
+                    .iter()
+                    .map(|g| {
+                        let n = Vector3::new(g.dx, g.dy, g.dz);
+                        let len2 = n.norm_squared();
+                        if g.v.is_finite() && len2.is_finite() && len2 > 1e-12 {
+                            (g.v.abs() / len2.sqrt(), -n * (g.v / len2))
+                        } else {
+                            (0.0, Vector3::zeros())
+                        }
+                    })
+                    .collect::<Vec<_>>(),
+                Err(_) => vec![(0.0, Vector3::zeros()); chunk.len()],
+            }
+        })
+        .flatten()
+        .collect()
+}
+
+/// Pull back mesh vertices that the mesher placed off the surface.
+///
+/// Fidget's dual contouring puts each cell's vertex where the surface's planes in that
+/// cell meet, and doesn't keep it inside the cell. Where the fit is badly conditioned, as
+/// at the sharp edge between a lattice sheet and a box face it is clipped by, a vertex can
+/// land millimetres away: `intersection(cuboid(…), gyroid(7, 0.8))` measured 53 mm across
+/// for a 42 mm box, with volume and walls wrong too, and spikes in exported files.
+///
+/// Each vertex's distance to the surface is estimated from the field and its gradient.
+/// Vertices off by more than a tenth of a cell are projected back with Newton steps;
+/// those off by more than two cells are first moved to the middle of their neighbours,
+/// since a Newton step from that far may land on another part of the surface.
+fn repair_stray_vertices(shape: &JitShape, mesh: &mut Mesh, cell: f32) {
+    let tape = shape.ez_grad_slice_tape();
+    let (near, far) = (0.1 * cell, 2.0 * cell);
+    let probe = |pts: &[Vector3<f32>]| surface_offsets(&tape, pts);
+    let off = |pts: &[Vector3<f32>], idx: Vec<usize>| -> Vec<(usize, f32)> {
+        let found = probe(pts);
+        idx.into_iter()
+            .zip(found)
+            .filter(|(_, (d, _))| *d > near)
+            .map(|(i, (d, _))| (i, d))
+            .collect()
+    };
+    let mut stray = off(&mesh.vertices, (0..mesh.vertices.len()).collect());
+    if stray.is_empty() {
+        return;
+    }
+    let mut neighbours: Option<Vec<Vec<usize>>> = None;
+    for _ in 0..4 {
+        let mut pts: Vec<Vector3<f32>> = stray.iter().map(|&(i, _)| mesh.vertices[i]).collect();
+        if stray.iter().any(|&(_, d)| d > far) {
+            let nb = neighbours.get_or_insert_with(|| {
+                let mut nb = vec![Vec::new(); mesh.vertices.len()];
+                for t in &mesh.triangles {
+                    for (a, b) in [(t.x, t.y), (t.y, t.z), (t.z, t.x)] {
+                        nb[a].push(b);
+                        nb[b].push(a);
+                    }
+                }
+                nb
+            });
+            for (p, &(i, d)) in pts.iter_mut().zip(&stray) {
+                if d > far && !nb[i].is_empty() {
+                    *p = nb[i]
+                        .iter()
+                        .map(|&j| mesh.vertices[j])
+                        .sum::<Vector3<f32>>()
+                        / nb[i].len() as f32;
+                }
+            }
+        }
+        for _ in 0..3 {
+            let steps = probe(&pts);
+            for (p, (_, step)) in pts.iter_mut().zip(steps) {
+                if step.norm() < far {
+                    *p += step;
+                }
+            }
+        }
+        for (&(i, _), p) in stray.iter().zip(&pts) {
+            mesh.vertices[i] = *p;
+        }
+        stray = off(&pts, stray.into_iter().map(|(i, _)| i).collect());
+        if stray.is_empty() {
+            break;
+        }
+    }
 }
 
 /// Octree depth (4 to 10) with enough cells of `resolution` to span a cube of half-side
@@ -426,6 +537,7 @@ fn march(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::f32::consts::PI;
 
     #[track_caller]
     fn close(a: f32, b: f32, tol: f32) {
@@ -518,5 +630,43 @@ mod tests {
         close(m.bounds.min[0], -5.0, 0.02);
         close(m.bounds.max[0], -1.0, 0.02);
         close(m.volume, 64.0, 0.5);
+    }
+
+    #[test]
+    fn a_lattice_clipped_by_a_box_stays_in_the_box() {
+        // The mesher placed vertices up to 11 mm outside the box where the sheets meet its
+        // faces, so this measured 52.9 × 49.9 × 20.4 mm.
+        let d =
+            Design::build("intersection(cuboid([0, 0, 0], [42, 42, 14]), gyroid(7, 0.8))").unwrap();
+        let m = measure(&d, Some(0.5), None).unwrap();
+        for i in 0..3 {
+            assert!(m.bounds.min[i] > -0.1, "{}", m.bounds);
+        }
+        assert!(
+            m.bounds.max[0] < 42.1 && m.bounds.max[1] < 42.1,
+            "{}",
+            m.bounds
+        );
+        assert!(m.bounds.max[2] < 14.1, "{}", m.bounds);
+    }
+
+    #[test]
+    fn strut_is_a_round_bar_with_round_ends() {
+        let d = Design::build("strut([0, 0, 0], [10, 0, 0], 1)").unwrap();
+        let m = measure(&d, Some(0.1), Some(2.0)).unwrap();
+        close(m.bounds.min[0], -1.0, 0.03);
+        close(m.bounds.max[0], 11.0, 0.03);
+        close(m.bounds.size()[1], 2.0, 0.03);
+        // A 10 mm cylinder and two half-spheres of radius 1.
+        close(m.volume, PI * 10.0 + 4.0 / 3.0 * PI, 0.4);
+        close(m.wall.unwrap().median, 2.0, 0.03);
+        // A point strut is a ball; a strut with no radius is refused.
+        let ball = Design::build("strut([1, 2, 3], [1, 2, 3], 2)").unwrap();
+        close(
+            measure(&ball, Some(0.1), None).unwrap().bounds.center()[2],
+            3.0,
+            0.02,
+        );
+        assert!(Design::build("strut([0, 0, 0], [1, 0, 0], 0)").is_err());
     }
 }

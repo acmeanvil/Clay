@@ -1,0 +1,66 @@
+id = "beam_panel"
+title = "A sandwich panel with a beam-lattice core"
+brief = """
+Design a sandwich panel with a beam-lattice core, to be 3D printed:
+
+- 42 × 42 mm in X and Y, 17 mm tall, with its lower corner at the origin.
+- Two solid face sheets 1.5 mm thick: Z from 0 to 1.5 and from 15.5 to 17.
+- Between them, a body-centred cubic (BCC) beam lattice of 7 mm cubic cells, 6 × 6 × 2
+  of them, with cell corners on a 7 mm grid starting at (0, 0, 1.5). Each cell has four
+  straight round struts, each joining one of the cell's corners to the opposite corner
+  through the cell's centre (288 struts in all). Nothing else is in the core.
+- All struts have the same diameter, at least 1.2 mm.
+- Total volume between 10,100 and 10,600 mm³: choose the strut diameter by measuring.
+- Every wall at least 1.2 mm thick.
+"""
+
+[[checks]]
+kind = "size"
+size = [42, 42, 17]
+tol = 0.1
+
+[[checks]]
+kind = "inside"
+what = "the face sheets"
+points = [[21, 21, 0.75], [21, 21, 16.25], [1, 41, 0.75], [41, 1, 16.25], [0.5, 0.5, 1], [41.5, 41.5, 16]]
+
+[[checks]]
+kind = "inside"
+what = "the struts and their nodes"
+points = [
+  [3.5, 3.5, 5], [38.5, 38.5, 12], [17.5, 24.5, 12], [7, 7, 8.5], [21, 35, 8.5],
+  [1.75, 1.75, 3.25], [5.25, 1.75, 3.25], [1.75, 5.25, 3.25], [5.25, 5.25, 3.25],
+  [26.25, 15.75, 10.25], [33.25, 40.25, 13.75],
+]
+
+[[checks]]
+kind = "outside"
+what = "the open space between struts"
+points = [
+  [3.5, 7, 5], [7, 3.5, 12], [3.5, 3.5, 8.5], [24.5, 24.5, 8.5], [17.5, 14, 5],
+  [14, 17.5, 12], [38.5, 35, 12], [0, 3.5, 5], [10.5, 42, 12],
+]
+
+[[checks]]
+kind = "fill"
+what = "the core (beams, not solid or empty)"
+lower = [0.5, 0.5, 2]
+upper = [41.5, 41.5, 15]
+min = 0.1
+max = 0.35
+
+[[checks]]
+kind = "period"
+lower = [1, 1, 2]
+upper = [41, 41, 15]
+period = 7
+
+[[checks]]
+kind = "volume"
+min = 10100
+max = 10600
+
+[[checks]]
+kind = "wall"
+min = 1.2
+max_share = 0.01

@@ -1,0 +1,76 @@
+id = "cooling_insert"
+title = "A mould core insert with conformal cooling"
+brief = """
+Design a mould core insert with conformal cooling channels, to be 3D printed in metal:
+
+- The insert is 80 mm in X (from -40 to 40) and 40 mm in Y (from 0 to 40), standing on
+  Z = 0 with flat side and end faces.
+- Its top, the moulding face, is curved: part of a cylinder of radius 70 mm whose axis runs
+  along Y through X = 0, Z = -40. So the top is at Z = 30 in the middle and falls to about
+  Z = 17.4 at the ends.
+- Two cooling channels, 6 mm in diameter, in the planes Y = 12 and Y = 28. Each follows the
+  curved top at a constant depth: its centre line is 8 mm below the moulding face all the
+  way along, and it runs out through both end faces (X = -40 and X = 40) as inlet and
+  outlet.
+- Name the channels `channel_1` (Y = 12) and `channel_2` (Y = 28) with `feature()`.
+- Every wall at least 3 mm thick, including between the channels and the outside.
+"""
+
+[[checks]]
+kind = "size"
+size = [80, 40, 30]
+tol = 0.1
+
+[[checks]]
+kind = "feature"
+name = "channel_1"
+axes = "y"
+center = [12]
+size = [6]
+tol = 0.1
+
+[[checks]]
+kind = "feature"
+name = "channel_2"
+axes = "y"
+center = [28]
+size = [6]
+tol = 0.1
+
+[[checks]]
+kind = "outside"
+what = "channel 1, along its centre line and across it"
+points = [
+  [-31.0, 12, 13.694], [-16.047, 12, 19.887], [0, 12, 22], [16.047, 12, 19.887], [31.0, 12, 13.694],
+  [0, 12, 24.5], [0, 12, 19.5], [0, 9.5, 22], [0, 14.5, 22],
+  [39.5, 12, 7.789], [-39.5, 12, 7.789],
+]
+
+[[checks]]
+kind = "outside"
+what = "channel 2, along its centre line and across it"
+points = [
+  [-31.0, 28, 13.694], [-16.047, 28, 19.887], [0, 28, 22], [16.047, 28, 19.887], [31.0, 28, 13.694],
+  [0, 28, 24.5], [0, 28, 19.5], [0, 25.5, 22], [0, 30.5, 22],
+  [39.5, 28, 7.789], [-39.5, 28, 7.789],
+]
+
+[[checks]]
+kind = "inside"
+what = "the wall between the channels and the moulding face"
+points = [[-33.25, 12, 17.591], [0, 12, 26.5], [33.25, 12, 17.591], [-33.25, 28, 17.591], [0, 28, 26.5], [33.25, 28, 17.591]]
+
+[[checks]]
+kind = "inside"
+what = "material under the channels"
+points = [[-28.75, 12, 9.796], [0, 12, 17.5], [28.75, 12, 9.796], [-28.75, 28, 9.796], [0, 28, 17.5], [28.75, 28, 9.796]]
+
+[[checks]]
+kind = "inside"
+what = "material between the channels"
+points = [[-31.0, 20, 13.694], [0, 20, 22], [31.0, 20, 13.694]]
+
+[[checks]]
+kind = "wall"
+min = 3.0
+max_share = 0.01

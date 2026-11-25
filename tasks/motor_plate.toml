@@ -1,0 +1,118 @@
+id = "motor_plate"
+title = "A lightened motor mounting plate"
+brief = """
+Design a motor mounting plate to be 3D printed, and make it light:
+
+- 80 × 80 mm in X and Y, centred on the origin (X and Y from -40 to 40), 4 mm thick (Z
+  from 0 to 4). Edges may be rounded by up to 1 mm.
+- A 22.2 mm bore for the motor's pilot, straight through at the centre. Name it `bore`.
+- Four motor screw holes, 3.4 mm in diameter, straight through at (±15.5, ±15.5). Name
+  them `motor_1` to `motor_4`.
+- Four mounting holes, 5.5 mm in diameter, straight through at (±34, ±34). Name them
+  `mount_1` to `mount_4`.
+- Leave at least 3 mm of solid material all round every hole, and a solid border at
+  least 4 mm wide along the outer edge.
+- Lighten the plate so its volume is between 15,000 and 16,500 mm³, any way you like.
+- Every wall at least 1.2 mm thick.
+"""
+
+[[checks]]
+kind = "size"
+size = [80, 80, 4]
+tol = 0.1
+
+[[checks]]
+kind = "feature"
+name = "bore"
+center = [0, 0]
+size = [22.2, 22.2]
+tol = 0.05
+
+[[checks]]
+kind = "feature"
+name = "motor_1"
+size = [3.4, 3.4]
+tol = 0.05
+
+[[checks]]
+kind = "feature"
+name = "motor_4"
+size = [3.4, 3.4]
+tol = 0.05
+
+[[checks]]
+kind = "feature"
+name = "mount_1"
+size = [5.5, 5.5]
+tol = 0.05
+
+[[checks]]
+kind = "feature"
+name = "mount_4"
+size = [5.5, 5.5]
+tol = 0.05
+
+[[checks]]
+kind = "outside"
+what = "the holes"
+points = [
+  [0, 0, 2], [10.5, 0, 2], [0, -10.5, 2],
+  [15.5, 15.5, 2], [-15.5, 15.5, 2], [-15.5, -15.5, 2], [15.5, -15.5, 2], [16.9, 15.5, 2],
+  [34, 34, 2], [-34, 34, 2], [-34, -34, 2], [34, -34, 2], [-34, -31.6, 2],
+]
+
+[[checks]]
+kind = "inside"
+what = "the ring round the bore (2.9 mm out)"
+points = [
+  [14.0, 0.0, 2], [9.899, 9.899, 2], [0.0, 14.0, 2], [-9.899, 9.899, 2],
+  [-14.0, 0.0, 2], [-9.899, -9.899, 2], [0.0, -14.0, 2], [9.899, -9.899, 2],
+  [14.0, 0.0, 0.2], [0.0, -14.0, 3.8],
+]
+
+[[checks]]
+kind = "inside"
+what = "the rings round the motor holes"
+points = [
+  [20.1, 15.5, 2], [18.753, 18.753, 2], [15.5, 20.1, 2], [12.247, 18.753, 2],
+  [10.9, 15.5, 2], [12.247, 12.247, 2], [15.5, 10.9, 2], [18.753, 12.247, 2],
+  [-10.9, 15.5, 2], [-12.247, 18.753, 2], [-15.5, 20.1, 2], [-18.753, 18.753, 2],
+  [-20.1, 15.5, 2], [-18.753, 12.247, 2], [-15.5, 10.9, 2], [-12.247, 12.247, 2],
+  [-10.9, -15.5, 2], [-12.247, -12.247, 2], [-15.5, -10.9, 2], [-18.753, -12.247, 2],
+  [-20.1, -15.5, 2], [-18.753, -18.753, 2], [-15.5, -20.1, 2], [-12.247, -18.753, 2],
+  [20.1, -15.5, 2], [18.753, -12.247, 2], [15.5, -10.9, 2], [12.247, -12.247, 2],
+  [10.9, -15.5, 2], [12.247, -18.753, 2], [15.5, -20.1, 2], [18.753, -18.753, 2],
+]
+
+[[checks]]
+kind = "inside"
+what = "the rings round the mounting holes"
+points = [
+  [39.65, 34.0, 2], [37.995, 37.995, 2], [34.0, 39.65, 2], [30.005, 37.995, 2],
+  [28.35, 34.0, 2], [30.005, 30.005, 2], [34.0, 28.35, 2], [37.995, 30.005, 2],
+  [-28.35, 34.0, 2], [-30.005, 37.995, 2], [-34.0, 39.65, 2], [-37.995, 37.995, 2],
+  [-39.65, 34.0, 2], [-37.995, 30.005, 2], [-34.0, 28.35, 2], [-30.005, 30.005, 2],
+  [-28.35, -34.0, 2], [-30.005, -30.005, 2], [-34.0, -28.35, 2], [-37.995, -30.005, 2],
+  [-39.65, -34.0, 2], [-37.995, -37.995, 2], [-34.0, -39.65, 2], [-30.005, -37.995, 2],
+  [39.65, -34.0, 2], [37.995, -30.005, 2], [34.0, -28.35, 2], [30.005, -30.005, 2],
+  [28.35, -34.0, 2], [30.005, -37.995, 2], [34.0, -39.65, 2], [37.995, -37.995, 2],
+]
+
+[[checks]]
+kind = "inside"
+what = "the border (3.9 mm in from the edge)"
+points = [
+  [36.1, 0, 2], [36.1, 20, 2], [36.1, -20, 2], [-36.1, 0, 2], [-36.1, 20, 2], [-36.1, -20, 2],
+  [0, 36.1, 2], [20, 36.1, 2], [-20, 36.1, 2], [0, -36.1, 2], [20, -36.1, 2], [-20, -36.1, 2],
+  [36.1, 0, 0.2], [0, -36.1, 3.8],
+]
+
+[[checks]]
+kind = "volume"
+min = 15000
+max = 16500
+
+[[checks]]
+kind = "wall"
+min = 1.2
+max_share = 0.01

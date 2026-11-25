@@ -30,6 +30,30 @@ fn rounded_box(lower, upper, radius) {
     outside + min(max(qx, max(qy, qz)), 0.0) - radius
 }
 
+/// A round strut (a capsule) from point `a` to point `b`, both [x, y, z], with rounded
+/// ends: an exact distance field, so `shell`, `offset` and `blend` work on it. For beam
+/// lattices, pipes and channels (cut a chain of struts away for a channel with bends).
+fn strut(a, b, radius) {
+    if radius <= 0.0 {
+        throw `strut: the radius must be positive (got ${radius})`;
+    }
+    let bx = (b[0] - a[0]) * 1.0;
+    let by = (b[1] - a[1]) * 1.0;
+    let bz = (b[2] - a[2]) * 1.0;
+    let px = x - a[0];
+    let py = y - a[1];
+    let pz = z - a[2];
+    let bb = bx * bx + by * by + bz * bz;
+    if bb == 0.0 {
+        return sqrt(px * px + py * py + pz * pz) - radius;
+    }
+    let h = min(max((px * bx + py * by + pz * bz) / bb, 0.0), 1.0);
+    let dx = px - bx * h;
+    let dy = py - by * h;
+    let dz = pz - bz * h;
+    sqrt(dx * dx + dy * dy + dz * dz) - radius
+}
+
 /// A gyroid sheet lattice filling all space: unit cell `cell`, sheet thickness
 /// about `wall` (within about ±13%; check with `measure`). Intersect it with a
 /// solid, or use `infill`.

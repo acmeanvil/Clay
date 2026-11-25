@@ -23,7 +23,7 @@ these kinds of trap:
 4. **Two conventions side by side.** Radius against diameter, about the origin against
    about the shape, 2D against 3D points.
 
-## Audit of 2026-11-24
+## Audit of 2026-11-24 (and later finds)
 
 | Probe | Found | Now |
 | --- | --- | --- |
@@ -40,6 +40,9 @@ these kinds of trap:
 | `move(shape, [3, 4])` | moves in X and Y | no trap |
 | a beam lattice of 500 struts (from the [beam-lattice experiment](voxel-backend.md#the-beam-lattice-experiment-2026-11-24)) | "Script terminated": Fidget's 50,000-step script limit, with no reason given | **fixed**: limited to 20 s instead, with an error that says so |
 | `rotate_z` of a shape away from the origin | turns about the origin, as the guide says | no trap |
+| `intersection(cuboid([0, 0, 0], [42, 42, 14]), gyroid(7, 0.8))` (while writing `beam_panel`, 2026-11-25) | `measure` said 52.9 × 49.9 × 20.4 mm: Fidget's mesher leaves a cell's vertex wherever the surface's planes meet, even millimetres outside the cell, at the sharp edges where sheets meet box faces. Bounds, volume, walls and exported files were all affected | **fixed**: `mesh()` projects vertices more than a tenth of a cell off the surface back onto it (from their neighbours' middle if over two cells off); now within 0.06 mm at 0.5 mm cells |
+| `strut` with a zero length, or a radius of 0 | a ball; an error | no trap |
+| `strut` takes a radius, `hole` a diameter | two conventions side by side | guide names each argument; watch in live runs |
 
 ### Lattice density, measured
 

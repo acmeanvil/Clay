@@ -19,6 +19,7 @@ cylinder of radius 5. Rhai has `let`, `if`, `for`, arrays, `fn` definitions and 
 | `cylinder([cx, cy], radius, z0, z1)` | cylinder along Z |
 | `extrude_z(shape2d, z0, z1)` | 2D shape (`circle`, `rectangle`) extruded along Z |
 | `circle(#{ center: [x, y], radius: r })`, `rectangle([x0, y0], [x1, y1])` | 2D shapes |
+| `strut([x0, y0, z0], [x1, y1, z1], radius)` | round bar between two points, with rounded ends: beams, pipes, and (cut away) channels; chain several for bends |
 
 ## Combining
 
@@ -99,6 +100,8 @@ infill(difference(disc, cut), schwarz_p(10, 1.2), 1.5)
   of it is enough (0.2 mm for a 0.8 mm wall). Finer is much slower: halving the
   resolution makes measuring 4 to 8 times slower. Shapes thinner than the resolution can be
   missed.
+- Measuring takes longer the more surface a part has: a part of a few hundred struts takes
+  10 to 30 s. Measure coarser while you iterate, and at the full resolution at the end.
 - Lattice walls and volumes come out only approximately as asked; when a requirement is
   tight (a volume range, a minimum wall), measure and adjust the cell size, the lattice
   wall and the skin until it's met.
