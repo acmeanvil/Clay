@@ -38,6 +38,7 @@ these kinds of trap:
 | a lattice returned on its own | clear error | no trap |
 | `difference(a, b, c)`, `union(a)` | errors (the second is cryptic) | no trap; could be clearer |
 | `move(shape, [3, 4])` | moves in X and Y | no trap |
+| a beam lattice of 500 struts (from the [beam-lattice experiment](voxel-backend.md#the-beam-lattice-experiment-2026-11-24)) | "Script terminated": Fidget's 50,000-step script limit, with no reason given | **fixed**: limited to 20 s instead, with an error that says so |
 | `rotate_z` of a shape away from the origin | turns about the origin, as the guide says | no trap |
 
 ### Lattice density, measured

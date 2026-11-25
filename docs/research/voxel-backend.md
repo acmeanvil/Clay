@@ -57,9 +57,37 @@ Start the voxel work when one of these is actually needed, not before:
 - STL or STEP parts that must become solids;
 - Puzzle's fields driving the design (likely in milestone 2).
 
-Before that, a cheap experiment sets the first threshold with a number: a test design task
-with a beam lattice of a few thousand struts, built in Fidget, to see where building,
-rendering and measuring break down.
+A first experiment (below) put a number on the first trigger.
+
+### The beam-lattice experiment (2026-11-24)
+
+A body-centred cubic beam lattice (four diagonal struts per 6 mm cell, 0.5 mm strut
+radius, exact capsule fields) between two plates, built, rendered and measured through
+`clay-mcp` as an agent would (`render` 512 px iso; `measure` at 0.25 mm with a 1 mm
+minimum wall):
+
+| Struts | Part | `build` | `render` | `measure` |
+| --- | --- | --- | --- | --- |
+| 108 | 18 mm | 0.0 s | 0.6 s | 1.5 s |
+| 256 | 24 mm | 0.1 s | 1.0 s | 3.0 s |
+| 500 | 30 mm | 0.4 s | 2.9 s | 22 s |
+| 864 | 36 mm | 0.9 s | 4.1 s | 59 s |
+| 2,048 | 48 mm | 4.6 s | 10.7 s | 152 s |
+
+Findings:
+
+- **Scripts were cut off first.** Fidget's Rhai engine stops a script after 50,000 steps,
+  so anything over about 400 struts failed with "Script terminated". Clay now stops
+  scripts after 20 seconds instead, with an error that says so.
+- **Fidget copes; `measure` is the limit.** Past about 500 struts, `measure` takes time
+  roughly in proportion to the part's surface area, and passes a minute at about 800
+  struts. Building and rendering stay quick. Balancing the union tree changes little
+  (59 against 62 s at 864 struts).
+- **So the first threshold is about how long the tools take, not about whether they work.**
+  A few thousand struts are usable but slow for an agent loop, and the next step there is
+  making `measure` faster, for example by sampling fewer wall rays on large surfaces,
+  before reaching for voxels. Voxels become necessary at tens of thousands of struts, or
+  for the other two triggers (mesh input, Puzzle's fields).
 
 ## Why not now
 
