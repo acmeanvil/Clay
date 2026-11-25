@@ -4,7 +4,8 @@
 simulation in the loop.**
 
 > **Status: milestone 1 in progress.** The geometry MCP server and the test design tasks
-> work (implicit geometry only, no Open CASCADE yet); a live run with an agent is next. Most of this README describes
+> work (implicit geometry only, no Open CASCADE yet). In the second live run an agent passed
+> all five tasks ([live runs](docs/runs/README.md)); harder tasks are next. Most of this README describes
 > what Clay is intended to be, and may change as the prototypes progress.
 
 ## What Clay is meant to be
