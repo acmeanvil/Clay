@@ -28,7 +28,7 @@ cylinder of radius 5. Rhai has `let`, `if`, `for`, arrays, `fn` definitions and 
 | `intersection(a, b, …)` | both |
 | `difference(a, b)` | `a` with `b` cut away |
 | `blend(a, b, radius)` | smooth union (a fillet of about `radius`) |
-| `offset(shape, d)` | grown by `d` (shrunk if negative) |
+| `offset(shape, d)` | grown by `d` (shrunk if negative). Growing rounds corners only where the field is a true distance: `cuboid`, `rectangle` and intersections keep sharp corners |
 | `shell(shape, wall)` | hollowed inward, leaving a skin `wall` thick |
 
 ## Holes
