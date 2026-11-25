@@ -13,11 +13,12 @@ use rayon::prelude::*;
 
 use crate::design::{Aabb, Design};
 
-/// Mesh a shape inside `bounds` with cells no larger than `resolution` mm (the octree's
-/// depth is capped, so very large parts get coarser cells; see [`mesh_cell`]).
+/// Mesh a shape inside `bounds` with cells of `resolution` mm (the octree's depth is
+/// capped, so very large parts get coarser cells; see [`mesh_cell`]).
 pub fn mesh(tree: &Tree, bounds: &Aabb, resolution: f32) -> Result<(Mesh, f32), String> {
-    let half = bounds.extent() / 2.0 * 1.02 + resolution;
-    let depth = mesh_depth(half, resolution);
+    let part_half = bounds.extent() / 2.0 * 1.02 + resolution;
+    let depth = mesh_depth(part_half, resolution);
+    let half = octree_half(part_half, resolution, depth);
     let c = bounds.center();
     let mut world_to_model = Matrix4::new_scaling(half);
     world_to_model
@@ -37,12 +38,20 @@ pub fn mesh(tree: &Tree, bounds: &Aabb, resolution: f32) -> Result<(Mesh, f32), 
     Ok((octree.walk_dual(), mesh_cell(half, depth)))
 }
 
-/// Octree depth for cells of about `resolution` across a cube of half-side `half` (4 to
-/// 10): no larger than asked, unless one level coarser is within 10% of it (each level
-/// multiplies the work by up to 4–8).
+/// Octree depth (4 to 10) with enough cells of `resolution` to span a cube of half-side
+/// `half`.
 fn mesh_depth(half: f32, resolution: f32) -> u8 {
     let cells = (2.0 * half / resolution.max(1e-3)).max(1.0);
-    ((cells / 1.1).log2().ceil() as u8).clamp(4, 10)
+    (cells.log2().ceil() as u8).clamp(4, 10)
+}
+
+/// The octree's half-side: the part's cube grown until `depth` levels give cells of exactly
+/// `resolution`. The octree's cells are a power of two across, so without this a part's
+/// cells come out up to twice as fine as asked, and measuring 4–8 times slower. The extra
+/// space is empty, which the octree skips cheaply. At the depth cap the part's own cube is
+/// kept, so cells get coarser instead.
+fn octree_half(part_half: f32, resolution: f32, depth: u8) -> f32 {
+    part_half.max(resolution * (1u32 << (depth - 1)) as f32)
 }
 
 fn mesh_cell(half: f32, depth: u8) -> f32 {
