@@ -10,8 +10,8 @@ the part. What a script can call comes from three places, and agents learn it fr
 
 | Where | What lives there |
 | --- | --- |
-| Fidget's Rhai bindings | `sphere`, `box`, `circle`, `rectangle`, `union`, `intersection`, `difference`, `blend`, `move`, `scale`, `rotate_*`, `extrude_z`, … |
-| `crates/clay-core/src/prelude.rhai` | Clay's own functions written in Rhai: `cylinder`, `hole`, `cuboid`, lattices, `infill`, `shell`, … |
+| Fidget's Rhai bindings | `sphere`, `box`, `circle`, `rectangle`, `union`, `intersection`, `difference`, `blend`, `move`, `rotate_*`, `extrude_z`, `remap`, … |
+| `crates/clay-core/src/prelude.rhai` | Clay's own functions written in Rhai: `cylinder`, `hole`, `cuboid`, lattices, `infill`, `shell`, `scale`, … A prelude function replaces a Fidget one of the same name (as `scale` does) |
 | `crates/clay-core/src/design.rs` | functions that need Rust: `feature()` and anything else that records data or needs more than field arithmetic |
 | `crates/clay-core/src/guide.md` | **what agents are told**, through the MCP `guide` tool |
 
@@ -27,9 +27,16 @@ the part. What a script can call comes from three places, and agents learn it fr
    caveat that measuring would reveal (like the gyroid's ±13% wall). Keep the guide short,
    because agents read all of it. Use an example that is not any task: a test fails if a
    line of a reference solution appears in the guide.
-4. **Test it.** Add a unit test in `clay-core` that builds and measures a script using it.
+4. **Probe it for traps.** Look for ways it builds without complaint but isn't what the
+   script appears to ask for: a field that isn't a distance (so `shell`, `offset` and
+   `infill` come out the wrong thickness), a parameter range that quietly goes solid, empty
+   or flat, and conventions that clash with neighbouring functions. Write small probe
+   scripts and measure them with `clay-check`. Fix the silent ones: make them correct, or
+   make them fail with an error that says what to change. Add what you found to
+   `docs/research/design-language-traps.md`.
+5. **Test it.** Add a unit test in `clay-core` that builds and measures a script using it.
    If it changes what a tool reports, extend `crates/clay-mcp/tests/stdio.rs`.
-5. **Check the tasks still mean what they say.** Run `cargo test --release`. A new
+6. **Check the tasks still mean what they say.** Run `cargo test --release`. A new
    function can make a `wrong/` design pass or a task trivial. If it does, update the task
    (see the `clay-new-task` skill).
 

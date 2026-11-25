@@ -119,6 +119,9 @@ model as images with lg-agent's Claude, OpenAI and Google models (looking_glass 
 - [A voxel backend for Clay](docs/research/voxel-backend.md): the decision to keep Fidget as
   the language and exact engine, and to add OpenVDB through a Clay-owned bridge when it's
   needed.
+- [Design-language traps](docs/research/design-language-traps.md): where a script can
+  build without complaint but not be what it asks for, how to look for that, and what's
+  been fixed.
 - [Live runs](docs/runs/README.md): what agents did with the test design tasks, and what
   changed because of it.
 
