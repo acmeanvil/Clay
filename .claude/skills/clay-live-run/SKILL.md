@@ -52,8 +52,8 @@ For each task, note:
 
 ## 5. Record and act
 
-Write the findings up as a short note: agent, model, date, a table of results, then the
-findings grouped as guide, tools, tasks. Ask the user where to keep it; no folder for run
-notes exists yet. Then make the fixes as separate commits, and
+Write the findings up as `docs/runs/<date>-<name>.md`: agent, model, date, Clay's commit,
+a table of results, then the findings grouped as guide, tools, tasks. Add it to the table in
+`docs/runs/README.md`. Then make the fixes as separate commits, and
 re-run the tasks they affect. Never put a task's solution into the guide while fixing it
 (the tests forbid it).

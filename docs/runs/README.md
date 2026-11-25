@@ -1,0 +1,12 @@
+# Live runs
+
+Notes from running the [test design tasks](../../tasks/README.md) live with an agent over
+Clay's MCP server. Each note records the agent, the model, the date and Clay's commit, a
+table of results, and the findings grouped as guide, tools and tasks. The fixes go in
+separate commits, which the note names.
+
+| Run | Agent and model | Result |
+| --- | --- | --- |
+| [First run](2026-11-24-first-run.md) | not recorded | not recorded; findings only |
+
+How to do a run: the `clay-live-run` skill (`.claude/skills/clay-live-run/SKILL.md`).

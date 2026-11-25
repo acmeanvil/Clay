@@ -14,8 +14,8 @@
 //! tol = 0.1
 //! ```
 //!
-//! Check kinds: `size`, `bounds`, `feature`, `inside`, `outside`, `wall`, `volume`, `fill`
-//! (see [`Check`]).
+//! Check kinds: `size`, `bounds`, `feature`, `inside`, `outside`, `wall`, `volume`, `period`,
+//! `fill` (see [`Check`]).
 
 use std::fmt::Write as _;
 use std::path::Path;

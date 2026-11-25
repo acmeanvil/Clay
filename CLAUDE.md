@@ -17,6 +17,8 @@ reasoning behind it.
 | `crates/clay-tasks` | task definitions and the `clay-check` binary |
 | `tasks/` | test design tasks: `<id>.toml`, `solutions/`, `right/`, `wrong/` (see `tasks/README.md`) |
 | `examples/` | example design scripts |
+| `docs/research/` | research notes and decisions (e.g. `voxel-backend.md`) |
+| `docs/runs/` | notes from live runs of the tasks with an agent |
 
 ## Commands
 
@@ -30,7 +32,9 @@ cargo run --release -p clay-core --example render -- examples/bracket.rhai out.p
 ```
 
 Use `--release`: meshing and measuring are slow unoptimised, even with the dev-profile
-overrides in `Cargo.toml`.
+overrides in `Cargo.toml`. CI (`.github/workflows/ci.yml`) runs `cargo fmt --check`,
+`cargo clippy --release --workspace --all-targets -- -D warnings` and the tests; run the
+same before pushing.
 
 ## Rules the tests enforce
 

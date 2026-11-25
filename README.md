@@ -115,6 +115,11 @@ model as images with lg-agent's Claude, OpenAI and Google models (looking_glass 
 - [Puzzle as Clay's simulation foundation](docs/research/puzzle-simulation-foundation.md):
   what Puzzle provides, the gaps for implicit geometry, four ways to simulate lattices, the
   design-to-simulation loops, and how the two programs connect.
+- [A voxel backend for Clay](docs/research/voxel-backend.md): the decision to keep Fidget as
+  the language and exact engine, and to add OpenVDB through a Clay-owned bridge when it's
+  needed.
+- [Live runs](docs/runs/README.md): what agents did with the test design tasks, and what
+  changed because of it.
 
 ## License
 

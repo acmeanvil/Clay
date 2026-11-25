@@ -302,6 +302,8 @@ embeddable.
   and engineers already know: CadQuery, build123d)?
 - Implicit engine: exact functions (Fidget/libfive: resolution-independent, sharp edges) or
   voxels (PicoGK/OpenVDB: simpler, real-world tested, memory-heavy)? Possibly both.
+  *Decided (2026-11-24): both. Fidget is the language and exact engine; OpenVDB through a
+  Clay-owned bridge, when needed. See [A voxel backend for Clay](voxel-backend.md).*
 - Target first users: 3D-printing lattices and heat exchangers (where implicit clearly wins)
   or general mechanical parts (where explicit dominates)?
 - License: permissive, GPL/AGPL, dual, or mixed (section 6). How Clay might earn money is the
