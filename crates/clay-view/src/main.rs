@@ -27,6 +27,7 @@ enum Reply {
         height: usize,
         took: Duration,
         features: Vec<String>,
+        bounds: clay_core::Aabb,
     },
     Measured(String),
     Error(String),
@@ -63,6 +64,7 @@ fn worker(requests: Receiver<Request>, replies: Sender<Reply>, ctx: egui::Contex
                             width,
                             height,
                             took: t.elapsed(),
+                            bounds: design.bounds,
                             features: design
                                 .features
                                 .iter()
@@ -140,6 +142,13 @@ struct App {
     section_on: bool,
     section_axis: usize,
     section_at: f32,
+    section_above: bool,
+    /// The part's bounds from the last build, to place the section plane.
+    bounds: Option<clay_core::Aabb>,
+    /// Pixels the image should have: the view's size on screen, in physical pixels.
+    want: u32,
+    /// The size of the last full-size request, to re-render when the window changes.
+    asked: u32,
     texture: Option<egui::TextureHandle>,
     status: String,
     error: Option<String>,
@@ -150,13 +159,43 @@ struct App {
     dragging: bool,
 }
 
+/// Full-size images are as large as the view on screen, within these limits.
+const MIN_PX: u32 = 512;
+const MAX_PX: u32 = 2400;
+
 impl App {
-    fn request(&self, size: u32, measure: bool) {
-        let section = self.section_on.then_some(clay_core::Section {
+    fn section(&self) -> clay_core::Section {
+        clay_core::Section {
             axis: self.section_axis,
             at: self.section_at,
-            keep_above: false,
-        });
+            keep_above: self.section_above,
+        }
+    }
+
+    /// Put the section plane through the middle of the part, and look at the cut face.
+    fn place_section(&mut self) {
+        if let Some(b) = &self.bounds {
+            self.section_at = b.center()[self.section_axis];
+        }
+        if let clay_core::View::Angles { azimuth, elevation } = self.section().default_view() {
+            self.azimuth = azimuth;
+            self.elevation = elevation;
+        }
+    }
+
+    /// A full-size image, at the view's own resolution.
+    fn full(&mut self, measure: bool) {
+        self.asked = self.want;
+        self.request(self.want, measure);
+    }
+
+    /// A quick image while dragging.
+    fn coarse(&self) {
+        self.request((self.want / 3).max(256), false);
+    }
+
+    fn request(&self, size: u32, measure: bool) {
+        let section = self.section_on.then(|| self.section());
         let _ = self.requests.send(Request {
             script: self.script.clone(),
             azimuth: self.azimuth,
@@ -192,7 +231,7 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         if self.reload() {
             self.status = "building…".into();
-            self.request(768, false);
+            self.full(false);
         }
         while let Ok(reply) = self.replies.try_recv() {
             match reply {
@@ -202,10 +241,20 @@ impl eframe::App for App {
                     height,
                     took,
                     features,
+                    bounds,
                 } => {
+                    let first = self.bounds.is_none();
+                    self.bounds = Some(bounds);
+                    if first && self.section_on {
+                        self.place_section();
+                        self.full(false);
+                    }
                     let image = egui::ColorImage::from_rgba_unmultiplied([width, height], &rgba);
                     self.texture = Some(ctx.load_texture("design", image, Default::default()));
-                    self.status = format!("rendered in {:.1} s", took.as_secs_f32());
+                    self.status = format!(
+                        "{width} × {height} px, rendered in {:.1} s",
+                        took.as_secs_f32()
+                    );
                     self.error = None;
                     self.features = features;
                 }
@@ -236,31 +285,60 @@ impl eframe::App for App {
                         if ui.button(name).clicked() {
                             self.azimuth = az;
                             self.elevation = el;
-                            self.request(768, false);
+                            self.full(false);
                         }
                     }
                 });
-                let mut changed = ui.checkbox(&mut self.section_on, "section").changed();
+                ui.separator();
+                let mut changed = false;
+                if ui.checkbox(&mut self.section_on, "section").changed() {
+                    if self.section_on {
+                        self.place_section();
+                    }
+                    changed = true;
+                }
                 if self.section_on {
+                    let mut moved = false;
                     ui.horizontal(|ui| {
                         for (i, a) in ["X", "Y", "Z"].iter().enumerate() {
-                            changed |= ui.radio_value(&mut self.section_axis, i, *a).changed();
+                            moved |= ui.radio_value(&mut self.section_axis, i, *a).changed();
                         }
+                        ui.separator();
+                        moved |= ui
+                            .selectable_value(&mut self.section_above, false, "keep below")
+                            .changed();
+                        moved |= ui
+                            .selectable_value(&mut self.section_above, true, "keep above")
+                            .changed();
                     });
-                    changed |= ui
-                        .add(
-                            egui::DragValue::new(&mut self.section_at)
-                                .speed(0.5)
-                                .suffix(" mm"),
-                        )
-                        .changed();
+                    if moved {
+                        self.place_section();
+                        changed = true;
+                    }
+                    let range = self.bounds.map_or(-100.0..=100.0, |b| {
+                        // Just inside the part, so the cut always leaves something to see.
+                        let (lo, hi) = (b.min[self.section_axis], b.max[self.section_axis]);
+                        let pad = (hi - lo) * 0.01;
+                        lo + pad..=hi - pad
+                    });
+                    let slider = ui.add(
+                        egui::Slider::new(&mut self.section_at, range)
+                            .suffix(" mm")
+                            .text(["x", "y", "z"][self.section_axis]),
+                    );
+                    if slider.dragged() {
+                        self.coarse();
+                    } else if slider.drag_stopped() || slider.changed() {
+                        changed = true;
+                    }
                 }
                 if changed {
-                    self.request(768, false);
+                    self.full(false);
                 }
+                ui.separator();
                 if ui.button("measure").clicked() {
                     self.measurement = "measuring…".into();
-                    self.request(768, true);
+                    self.full(true);
                 }
                 ui.separator();
                 if !self.features.is_empty() {
@@ -273,8 +351,10 @@ impl eframe::App for App {
                 ui.monospace(&self.measurement);
             });
         egui::CentralPanel::default().show(ctx, |ui| {
+            let avail = ui.available_size();
+            let px = (avail.x.max(avail.y) * ctx.pixels_per_point()) as u32;
+            self.want = px.clamp(MIN_PX, MAX_PX);
             if let Some(tex) = &self.texture {
-                let avail = ui.available_size();
                 let size = tex.size_vec2();
                 let scale = (avail.x / size.x).min(avail.y / size.y);
                 let response = ui.add(
@@ -287,10 +367,14 @@ impl eframe::App for App {
                     self.azimuth = (self.azimuth - d.x * 0.5).rem_euclid(360.0);
                     self.elevation = (self.elevation + d.y * 0.5).clamp(-89.0, 89.0);
                     self.dragging = true;
-                    self.request(256, false);
+                    self.coarse();
                 } else if self.dragging {
                     self.dragging = false;
-                    self.request(768, false);
+                    self.full(false);
+                } else if ctx.input(|i| i.pointer.any_down()) {
+                    // A window being resized: wait until it's let go.
+                } else if self.asked.abs_diff(self.want) * 10 > self.asked {
+                    self.full(false);
                 }
             } else {
                 ui.label("waiting for the first image…");
@@ -331,6 +415,10 @@ fn main() -> eframe::Result {
                 section_on: false,
                 section_axis: 1,
                 section_at: 0.0,
+                section_above: false,
+                bounds: None,
+                want: 1024,
+                asked: 1024,
                 texture: None,
                 status: String::new(),
                 error: None,
