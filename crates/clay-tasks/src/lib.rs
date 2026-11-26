@@ -15,7 +15,7 @@
 //! ```
 //!
 //! Check kinds: `size`, `bounds`, `within`, `feature`, `inside`, `outside`, `wall`,
-//! `volume`, `area`, `period`, `fill`, `connected` (see [`Check`]).
+//! `gap`, `volume`, `area`, `period`, `fill`, `connected` (see [`Check`]).
 
 use std::fmt::Write as _;
 use std::path::Path;
@@ -30,8 +30,8 @@ pub struct Task {
     pub title: String,
     /// What the agent is told (the checker adds how to work and where to save).
     pub brief: String,
-    /// Measuring resolution in mm (default: a quarter of the `wall` check's minimum, or
-    /// Clay's default if that's finer).
+    /// Measuring resolution in mm (default: a quarter of the smallest `wall` or `gap`
+    /// minimum, or Clay's default if that's finer).
     pub resolution: Option<f32>,
     pub checks: Vec<Check>,
 }
@@ -72,6 +72,14 @@ pub enum Check {
     /// thinner than `min`, less a measuring tolerance `tol` (default 0.02 mm: a wall built
     /// to exactly the minimum measures a few thousandths under it).
     Wall {
+        min: f32,
+        max_share: f32,
+        tol: Option<f32>,
+    },
+    /// Gap width, the empty space between surfaces that face each other (between fins or
+    /// pins, across a channel): at most `max_share` of those surfaces may face another
+    /// closer than `min`, less `tol` (default 0.02 mm). Open air doesn't count.
+    Gap {
         min: f32,
         max_share: f32,
         tol: Option<f32>,
@@ -210,12 +218,21 @@ pub fn check(task: &Task, script: &str) -> Report {
             };
         }
     };
-    let min_wall = task.checks.iter().find_map(|c| match c {
-        Check::Wall { min, .. } => Some(*min),
-        _ => None,
-    });
+    // The thinnest wall or gap to check: measured at a quarter of it, as the guide advises.
+    let min_wall = task
+        .checks
+        .iter()
+        .filter_map(|c| match c {
+            Check::Wall { min, .. } | Check::Gap { min, .. } => Some(*min),
+            _ => None,
+        })
+        .reduce(f32::min);
     let wall_limit = task.checks.iter().find_map(|c| match c {
         Check::Wall { min, tol, .. } => Some(min - tol.unwrap_or(WALL_TOL)),
+        _ => None,
+    });
+    let gap_limit = task.checks.iter().find_map(|c| match c {
+        Check::Gap { min, tol, .. } => Some(min - tol.unwrap_or(WALL_TOL)),
         _ => None,
     });
     // Without a resolution in the task, measure the way the guide tells agents to: at a
@@ -223,7 +240,7 @@ pub fn check(task: &Task, script: &str) -> Report {
     let resolution = task
         .resolution
         .or_else(|| min_wall.map(|w| (w / 4.0).min(clay_core::default_resolution(&design.bounds))));
-    let m = match clay_core::measure(&design, resolution, wall_limit) {
+    let m = match clay_core::measure(&design, resolution, wall_limit, gap_limit) {
         Ok(m) => m,
         Err(e) => {
             return Report {
@@ -369,6 +386,40 @@ fn check_one(c: &Check, d: &Design, m: &Measurement) -> Outcome {
                             w.p1,
                             w.p5,
                             w.median
+                        ),
+                    }
+                }
+            }
+        }
+        Check::Gap {
+            min,
+            max_share,
+            tol,
+        } => {
+            let label = format!(
+                "gaps ≥ {min} mm (at most {:.1}% of facing surface closer than {:.3})",
+                max_share * 100.0,
+                min - tol.unwrap_or(WALL_TOL)
+            );
+            match &m.gap {
+                // No surfaces face each other, so nothing is too close.
+                None => Outcome {
+                    label,
+                    pass: true,
+                    detail: "no surfaces face each other".into(),
+                },
+                Some(g) => {
+                    let share = g.below.as_ref().map_or(0.0, |b| b.1);
+                    Outcome {
+                        label,
+                        pass: share <= *max_share,
+                        detail: format!(
+                            "{:.2}% closer; min {:.3}, 1st percentile {:.3}, 5th {:.3}, median {:.3}",
+                            share * 100.0,
+                            g.min,
+                            g.p1,
+                            g.p5,
+                            g.median
                         ),
                     }
                 }

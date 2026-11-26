@@ -294,3 +294,20 @@ fn a_measure_sent_with_its_build_waits_for_it() {
     let missing = text_of(reply(4));
     assert!(missing.contains("there is no design \"d3\""), "{missing}");
 }
+
+#[test]
+fn gaps_are_reported_against_a_minimum() {
+    let dir = std::env::temp_dir();
+    let mut s = Server::start(&dir);
+    s.call(
+        "build",
+        json!({"script": "union(cuboid([0, 0, 0], [20, 20, 2]), cuboid([0, 0, 5], [20, 20, 7]))"}),
+    );
+    let (err, text, _) = s.call(
+        "measure",
+        json!({"design": "d1", "resolution": 0.25, "min_gap": 3.5}),
+    );
+    assert!(!err, "{text}");
+    assert!(text.contains("gaps ("), "{text}");
+    assert!(text.contains("narrower than 3.5 mm"), "{text}");
+}

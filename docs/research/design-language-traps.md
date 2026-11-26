@@ -47,6 +47,8 @@ these kinds of trap:
 | `if x > 0 { … }` | "cannot compare Tree types during function tracing" | error now says fields can't be tested, and to use min, max, abs |
 | a `fn` using a `let` from outside it | "Variable not found" | error and guide say to pass it as an argument |
 | `union` of more than 8 shapes (third live run) | "Function not found: union (Tree, …)" | error and guide give the array form |
+| pins 1 mm apart (Haiku's heat sink, [fifth live run](../runs/2026-11-25-fifth-run.md)) | passes every check, but unprintable: no way to measure gaps | **added**: `measure` reports gaps (`min_gap`), and tasks can check them |
+| two `build` calls sent together, then `measure` with a guessed id | the ids could come out in either order, so the measure could silently measure the other design | **fixed**: ids are given in call order, and a call waits for the build it names |
 
 ### Lattice density, measured
 

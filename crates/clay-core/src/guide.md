@@ -97,8 +97,12 @@ infill(difference(disc, cut), schwarz_p(10, 1.2), 1.5)
   uses the ray method: from points on the surface, the distance straight through the
   material. Thin readings at knife edges (where a cut meets a sheet at an angle) are real
   feather edges.
+- `measure` also gives **gaps**: the empty space between surfaces that face each other
+  (between fins or pins, across a slot or a channel), measured the same way. Give
+  `min_gap` to see how much is narrower than a minimum, for example so powder can be
+  cleared. Open air around the part doesn't count.
 - Pick `measure`'s `resolution` from the thinnest wall you need to check: about a quarter
-  of it is enough (0.2 mm for a 0.8 mm wall). Finer is much slower: halving the
+  of it is enough (0.2 mm for a 0.8 mm wall), and the same for a gap. Finer is much slower: halving the
   resolution makes measuring 4 to 8 times slower. Shapes thinner than the resolution can be
   missed.
 - Measuring takes longer the more surface a part has: a part of a few hundred struts takes

@@ -9,7 +9,8 @@ Design a heat sink to be 3D printed in aluminium:
   30,000 mm² of surface area in all.
 - Everything within the base's 50 × 50 mm footprint and no higher than Z = 25.
 - Volume at most 28,000 mm³.
-- Every wall at least 1.2 mm thick.
+- Every wall at least 1.2 mm thick, and every gap between fins, pins or other parts at
+  least 1.5 mm wide, so the powder can be cleared out and air can flow.
 """
 
 [[checks]]
@@ -37,4 +38,9 @@ max = 28000
 [[checks]]
 kind = "wall"
 min = 1.2
+max_share = 0.01
+
+[[checks]]
+kind = "gap"
+min = 1.5
 max_share = 0.01

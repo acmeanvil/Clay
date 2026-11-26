@@ -123,6 +123,9 @@ struct MeasureRequest {
     /// A minimum wall thickness in mm to check against: reports how much of the surface is
     /// thinner, and where. Readings up to 0.02 mm short count as measuring error.
     min_wall: Option<f32>,
+    /// A minimum gap in mm (the empty space between surfaces that face each other, such
+    /// as between fins or across a channel): reports how much is narrower, and where.
+    min_gap: Option<f32>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -142,6 +145,29 @@ fn ok(content: Vec<ContentBlock>) -> Result<CallToolResult, ErrorData> {
 
 fn fail(text: impl Into<String>) -> Result<CallToolResult, ErrorData> {
     Ok(CallToolResult::error(vec![ContentBlock::text(text.into())]))
+}
+
+/// Report how much of the surface is under `asked` (a wall "thinner", a gap "narrower").
+fn below(t: &mut String, word: &str, asked: Option<f32>, w: &clay_core::WallStats) {
+    let (Some(asked), Some((_, share, places))) = (asked, &w.below) else {
+        return;
+    };
+    let tol = clay_core::WALL_TOLERANCE;
+    if *share == 0.0 {
+        t.push_str(&format!(
+            "nothing is {word} than {asked} mm (allowing {tol} mm measuring error)\n"
+        ));
+    } else {
+        let share = if *share < 0.001 {
+            "isolated spots (under 0.1% of the surface)".to_string()
+        } else {
+            format!("{:.1}% of the surface", share * 100.0)
+        };
+        t.push_str(&format!(
+            "{word} than {asked} mm (by more than {tol} mm measuring error): {share}, around {}\n",
+            places.iter().map(|p| v3(*p)).collect::<Vec<_>>().join(", ")
+        ));
+    }
 }
 
 fn v3(p: [f32; 3]) -> String {
@@ -356,8 +382,9 @@ impl Clay {
     #[tool(
         description = "Measure a built design exactly (from a mesh): bounds, size, volume, \
             surface area, wall thickness (min, percentiles, and where it's thin; with \
-            `min_wall`, how much is thinner than that) and every named feature's bounds, \
-            center and size. Units mm.",
+            `min_wall`, how much is thinner than that), gaps between facing surfaces (with \
+            `min_gap`, how much is narrower) and every named feature's bounds, center and \
+            size. Units mm.",
         annotations(read_only_hint = true)
     )]
     async fn measure(
@@ -368,13 +395,14 @@ impl Clay {
             Ok(d) => d,
             Err(e) => return fail(e),
         };
-        let (res, min_wall) = (req.resolution, req.min_wall);
+        let (res, min_wall, min_gap) = (req.resolution, req.min_wall, req.min_gap);
         if res.is_some_and(|r| r.is_nan() || r <= 0.0) {
             return fail("resolution must be a positive number of mm");
         }
         // Same rule as clay-check: a few hundredths short of the minimum is measuring error.
         let limit = min_wall.map(|w| w - clay_core::WALL_TOLERANCE);
-        let measured = match blocking(move || clay_core::measure(&d, res, limit)).await {
+        let gap_limit = min_gap.map(|g| g - clay_core::WALL_TOLERANCE);
+        let measured = match blocking(move || clay_core::measure(&d, res, limit, gap_limit)).await {
             Ok(m) => m,
             Err(e) => return fail(e),
         };
@@ -407,27 +435,28 @@ impl Clay {
                     w.p5,
                     w.median
                 ));
-                if let (Some(asked), Some((_, share, places))) = (min_wall, &w.below) {
-                    let tol = clay_core::WALL_TOLERANCE;
-                    if *share == 0.0 {
-                        t.push_str(&format!(
-                            "nothing is thinner than {asked} mm (allowing {tol} mm measuring error)\n"
-                        ));
-                    } else {
-                        let share = if *share < 0.001 {
-                            "isolated spots (under 0.1% of the surface)".to_string()
-                        } else {
-                            format!("{:.1}% of the surface", share * 100.0)
-                        };
-                        t.push_str(&format!(
-                            "thinner than {asked} mm (by more than {tol} mm measuring error): \
-                             {share}, around {}\n",
-                            places.iter().map(|p| v3(*p)).collect::<Vec<_>>().join(", ")
-                        ));
-                    }
-                }
+                below(&mut t, "thinner", min_wall, w);
             }
             None => t.push_str("wall thickness: no samples (the part may be too thin)\n"),
+        }
+        match &m.gap {
+            Some(g) => {
+                t.push_str(&format!(
+                    "gaps ({} samples, across empty space to the facing surface): min {:.3} mm \
+                     at {}; 1st percentile {:.3}; 5th {:.3}; median {:.3}\n",
+                    g.samples,
+                    g.min,
+                    v3(g.min_at),
+                    g.p1,
+                    g.p5,
+                    g.median
+                ));
+                below(&mut t, "narrower", min_gap, g);
+            }
+            None if min_gap.is_some() => {
+                t.push_str("gaps: no surfaces face each other, so nothing is narrower\n")
+            }
+            None => {}
         }
         if !m.features.is_empty() {
             t.push_str("features:\n");
@@ -501,7 +530,11 @@ impl ServerHandler for Clay {
     }
 }
 
-#[tokio::main]
+// One thread for the tool handlers, so they start in the order the calls arrive and
+// `build` hands out ids in call order (on several threads, two builds sent together could
+// swap ids, and a measure sent with them would measure the wrong one). The geometry runs
+// on blocking threads, so calls still run side by side.
+#[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cwd = std::env::current_dir()?;
     let service = Clay::new(cwd).serve(rmcp::transport::stdio()).await?;

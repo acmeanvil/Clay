@@ -224,6 +224,9 @@ pub struct Measurement {
     pub area: f32,
     pub triangles: usize,
     pub wall: Option<WallStats>,
+    /// Gap widths: the empty space between surfaces that face each other (between fins,
+    /// across a hole or a channel), measured like walls. `None` if no surfaces face.
+    pub gap: Option<WallStats>,
     pub features: Vec<FeatureStats>,
 }
 
@@ -253,6 +256,7 @@ pub fn measure(
     design: &Design,
     resolution: Option<f32>,
     min_wall: Option<f32>,
+    min_gap: Option<f32>,
 ) -> Result<Measurement, String> {
     let resolution = resolution.unwrap_or_else(|| default_resolution(&design.bounds));
     let (part, cell) = mesh(&design.tree, &design.bounds, resolution)?;
@@ -264,6 +268,16 @@ pub fn measure(
         cell,
         bounds.radius() * 2.0,
         min_wall,
+    );
+    // Gaps are walls of the empty space: the same rays, cast from the surface outward
+    // through the negated field until they meet material. Rays into open air never do,
+    // so only surfaces that face each other count.
+    let gap = wall_thickness(
+        &JitShape::from(-design.tree.clone()),
+        &part,
+        cell,
+        bounds.radius() * 2.0,
+        min_gap,
     );
     let mut features = Vec::new();
     for f in &design.features {
@@ -287,6 +301,7 @@ pub fn measure(
         area,
         triangles: part.triangles.len(),
         wall,
+        gap,
         features,
     })
 }
@@ -572,7 +587,7 @@ mod tests {
     #[test]
     fn a_plate_has_exact_size_volume_and_wall() {
         let d = Design::build("cuboid([0, 0, 0], [40, 20, 3])").unwrap();
-        let m = measure(&d, Some(0.2), Some(2.0)).unwrap();
+        let m = measure(&d, Some(0.2), Some(2.0), None).unwrap();
         close(m.bounds.min[0], 0.0, 0.01);
         close(m.bounds.max[0], 40.0, 0.01);
         close(m.bounds.max[2], 3.0, 0.01);
@@ -593,7 +608,7 @@ mod tests {
                difference(cuboid([0, 0, 0], [30, 14, 6]), h)"#,
         )
         .unwrap();
-        let m = measure(&d, None, None).unwrap();
+        let m = measure(&d, None, None, None).unwrap();
         let h = &m.features[0];
         assert_eq!(h.name, "hole");
         close(h.bounds.center()[0], 12.5, 0.02);
@@ -605,7 +620,7 @@ mod tests {
     fn gyroid_walls_come_out_near_what_was_asked() {
         let d =
             Design::build("intersection(cuboid([0, 0, 0], [24, 24, 24]), gyroid(8, 0.8))").unwrap();
-        let m = measure(&d, Some(0.15), Some(0.6)).unwrap();
+        let m = measure(&d, Some(0.15), Some(0.6), None).unwrap();
         let w = m.wall.unwrap();
         close(w.median, 0.8, 0.08);
         assert!(w.p5 > 0.6, "{w:?}");
@@ -622,7 +637,7 @@ mod tests {
             "union(cuboid([0, 0, 0], [10, 10, 10]), cuboid([4.75, 0, 10], [5.25, 10, 14]))",
         )
         .unwrap();
-        let m = measure(&d, Some(0.05), Some(0.8)).unwrap();
+        let m = measure(&d, Some(0.05), Some(0.8), None).unwrap();
         let w = m.wall.unwrap();
         close(w.min, 0.5, 0.03);
         let (_, share, places) = w.below.unwrap();
@@ -640,7 +655,10 @@ mod tests {
             ("shell(scale(sphere(10), [0.5, 1, 1]), 1.5)", false),
         ] {
             let d = Design::build(script).unwrap();
-            let w = measure(&d, Some(0.2), Some(1.5)).unwrap().wall.unwrap();
+            let w = measure(&d, Some(0.2), Some(1.5), None)
+                .unwrap()
+                .wall
+                .unwrap();
             assert!(w.min > 1.45, "{script}: {w:?}");
             if exact {
                 close(w.median, 1.5, 0.03);
@@ -651,7 +669,7 @@ mod tests {
     #[test]
     fn scaling_by_a_negative_factor_mirrors() {
         let d = Design::build("scale(cuboid([1, 0, 0], [5, 4, 4]), [-1, 1, 1])").unwrap();
-        let m = measure(&d, Some(0.2), None).unwrap();
+        let m = measure(&d, Some(0.2), None, None).unwrap();
         close(m.bounds.min[0], -5.0, 0.02);
         close(m.bounds.max[0], -1.0, 0.02);
         close(m.volume, 64.0, 0.5);
@@ -663,7 +681,7 @@ mod tests {
         // faces, so this measured 52.9 × 49.9 × 20.4 mm.
         let d =
             Design::build("intersection(cuboid([0, 0, 0], [42, 42, 14]), gyroid(7, 0.8))").unwrap();
-        let m = measure(&d, Some(0.5), None).unwrap();
+        let m = measure(&d, Some(0.5), None, None).unwrap();
         for i in 0..3 {
             assert!(m.bounds.min[i] > -0.1, "{}", m.bounds);
         }
@@ -678,7 +696,7 @@ mod tests {
     #[test]
     fn strut_is_a_round_bar_with_round_ends() {
         let d = Design::build("strut([0, 0, 0], [10, 0, 0], 1)").unwrap();
-        let m = measure(&d, Some(0.1), Some(2.0)).unwrap();
+        let m = measure(&d, Some(0.1), Some(2.0), None).unwrap();
         close(m.bounds.min[0], -1.0, 0.03);
         close(m.bounds.max[0], 11.0, 0.03);
         close(m.bounds.size()[1], 2.0, 0.03);
@@ -688,10 +706,35 @@ mod tests {
         // A point strut is a ball; a strut with no radius is refused.
         let ball = Design::build("strut([1, 2, 3], [1, 2, 3], 2)").unwrap();
         close(
-            measure(&ball, Some(0.1), None).unwrap().bounds.center()[2],
+            measure(&ball, Some(0.1), None, None)
+                .unwrap()
+                .bounds
+                .center()[2],
             3.0,
             0.02,
         );
         assert!(Design::build("strut([0, 0, 0], [1, 0, 0], 0)").is_err());
+    }
+
+    #[test]
+    fn gaps_between_fins_and_across_holes_are_measured() {
+        // Two plates 3 mm apart, and a 4 mm hole through a block: the gaps are 3 and 4 mm.
+        let d =
+            Design::build("union(cuboid([0, 0, 0], [20, 20, 2]), cuboid([0, 0, 5], [20, 20, 7]))")
+                .unwrap();
+        let g = measure(&d, Some(0.2), None, Some(3.5))
+            .unwrap()
+            .gap
+            .unwrap();
+        close(g.median, 3.0, 0.03);
+        assert!(g.below.unwrap().1 > 0.9);
+        let d =
+            Design::build("difference(cuboid([0, 0, 0], [20, 20, 10]), hole([10, 10], 4, -1, 11))")
+                .unwrap();
+        let g = measure(&d, Some(0.1), None, None).unwrap().gap.unwrap();
+        close(g.median, 4.0, 0.03);
+        // A lone convex part has no facing surfaces.
+        let d = Design::build("sphere(5)").unwrap();
+        assert!(measure(&d, Some(0.2), None, None).unwrap().gap.is_none());
     }
 }
