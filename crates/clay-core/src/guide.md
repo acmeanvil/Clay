@@ -49,6 +49,11 @@ is refused (over half the cell for Schwarz P). Never return a lattice on its own
 - `infill(part, gyroid(8, 0.8), 1.2)`: the part with a 1.2 mm skin and gyroid inside.
 - `intersection(part, gyroid(8, 0.8))`: the lattice clipped to the part, no skin.
 
+**Graded lattices:** `gyroid_graded(cell, low, high, s)` varies the sheet from `low` to
+`high` mm as a field `s` goes from 0 to 1. `sampled(points, radius)` makes such a field
+from values at points, `[[x, y, z, value], …]` (a simulation's stress, say), each sample
+reaching about `radius` mm; scale the values to 0–1 first.
+
 **Cut holes and other openings before `infill`**, so the skin lines them:
 `infill(difference(body, holes), lattice, skin)`. Cutting after `infill` leaves the lattice
 exposed inside the hole.

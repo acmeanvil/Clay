@@ -69,6 +69,50 @@ fn gyroid(cell, wall) {
     abs(g) / (1.5 * k) - wall / 2.0
 }
 
+/// A gyroid whose sheet thickness varies: from `low` where the field `s` is 0 to `high`
+/// where it is 1 (`s` is clamped to that range), for a lattice graded by a stress or
+/// temperature field (see `sampled`). `low` and `high` are numbers, so they're checked
+/// like `gyroid`'s wall.
+fn gyroid_graded(cell, low, high, s) {
+    if high > 0.25 * cell {
+        throw `gyroid_graded(${cell}, ${low}, ${high}, …): the thickest wall is over a quarter of the ${cell} mm cell, so the lattice would be almost solid there; use a thinner wall or a larger cell`;
+    }
+    if low <= 0.0 || low > high {
+        throw `gyroid_graded: the walls must satisfy 0 < low <= high (got ${low} and ${high})`;
+    }
+    let t = min(max(s, 0.0), 1.0);
+    let wall = low + (high - low) * t;
+    let k = 2.0 * PI / cell;
+    let g = sin(x * k) * cos(y * k) + sin(y * k) * cos(z * k) + sin(z * k) * cos(x * k);
+    abs(g) / (1.5 * k) - wall / 2.0
+}
+
+/// A smooth field through sampled values: `points` is an array of [x, y, z, value] (from a
+/// simulation's results, say), and `radius` (mm) how far each sample reaches, about the
+/// spacing between them. Each point's value is a weighted mean of the samples, the
+/// weights falling off as exp(-(distance / radius)²); far from every sample it tends to
+/// their plain mean.
+fn sampled(points, radius) {
+    if points.len() == 0 {
+        throw "sampled: no points";
+    }
+    let r2 = radius * radius * 1.0;
+    let mean = 0.0;
+    for p in points {
+        mean += p[3];
+    }
+    mean /= points.len();
+    // A small background weight on the mean keeps the field defined far away.
+    let num = 1e-6 * mean;
+    let den = 1e-6;
+    for p in points {
+        let w = exp(-(square(x - p[0]) + square(y - p[1]) + square(z - p[2])) / r2);
+        num = num + w * p[3];
+        den = den + w;
+    }
+    num / den
+}
+
 /// A Schwarz P sheet lattice filling all space: unit cell `cell`, sheet
 /// thickness about `wall` (it varies more than the gyroid's, about ±30%).
 fn schwarz_p(cell, wall) {

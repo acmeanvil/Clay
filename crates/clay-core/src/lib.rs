@@ -5,15 +5,18 @@
 //! Units are millimetres; Z is up.
 
 mod bounds;
+mod csg;
 mod design;
 mod export;
 mod measure;
 mod render;
+mod tetmesh;
 
 /// The design language, for agents (the MCP server's `guide` tool) and people.
 pub const GUIDE: &str = include_str!("guide.md");
 
 pub use bounds::SEARCH;
+pub use csg::{Construction, Csg, record};
 pub use design::{Aabb, BuildError, Design, Feature, PRELUDE};
 pub use export::{Exported, Format, default_export_resolution, export};
 pub use measure::{
@@ -21,3 +24,4 @@ pub use measure::{
     default_resolution, measure, mesh,
 };
 pub use render::{Rendered, Section, VIEW_NAMES, View, render};
+pub use tetmesh::TetMesh;

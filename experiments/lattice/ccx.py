@@ -1,0 +1,135 @@
+"""Press a Clay volume mesh (.inp, from `cargo run -p clay-core --example export -- part.rhai
+part.inp <cell>`) between its lowest and highest faces with CalculiX, directly.
+
+Puzzle can't take a lattice yet: its faceted import needs every face patch to be a
+parametrisable surface, which a gyroid isn't, and it reads no volume meshes. So this
+writes the CalculiX deck itself, with the same loads as `fe.py`: the bottom face held,
+the top face pushed down by `push` mm, free across.
+
+    python experiments/lattice/ccx.py part.inp --E 68900 --nu 0.33
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+CCX = os.environ.get(
+    "CCX", str(Path(__file__).resolve().parents[3] / "Puzzle/.pixi/envs/calculix/bin/ccx")
+)
+
+
+def nodes_of(inp: Path) -> dict[int, tuple[float, float, float]]:
+    out: dict[int, tuple[float, float, float]] = {}
+    reading = False
+    with open(inp) as f:
+        for line in f:
+            if line.startswith("*"):
+                reading = line.upper().startswith("*NODE") and "PRINT" not in line.upper()
+                continue
+            if reading and line.strip():
+                i, x, y, z = line.split(",")
+                out[int(i)] = (float(x), float(y), float(z))
+    return out
+
+
+def nset(name: str, ids: list[int]) -> str:
+    rows = [", ".join(str(i) for i in ids[k : k + 12]) for k in range(0, len(ids), 12)]
+    return f"*NSET, NSET={name}\n" + "\n".join(rows) + "\n"
+
+
+def slide_bc(nodes: dict, bottom: list[int]) -> str:
+    """Bottom held in Z only; its node nearest the lowest x + y held across too, and the one
+    farthest along x held in y, so it can't slide or turn."""
+    a = min(bottom, key=lambda i: nodes[i][0] + nodes[i][1])
+    b = max(bottom, key=lambda i: nodes[i][0] - abs(nodes[i][1] - nodes[a][1]))
+    return f"NBOT, 3, 3, 0\n{a}, 1, 2, 0\n{b}, 2, 2, 0\n"
+
+
+def press(
+    mesh: Path,
+    E: float,
+    nu: float,
+    push: float = 0.01,
+    tol: float = 1e-3,
+    workdir: Path | None = None,
+    solver: str = "ITERATIVE CHOLESKY",
+    slide: bool = False,
+    faces: str = "z",
+    along: str = "z",
+) -> dict:
+    """Press the mesh; E in MPa (N/mm², since the mesh is in mm). With `slide`, the bottom
+    is held only in Z (and two of its nodes against rigid motion), so a prism is in pure
+    uniaxial compression: k = E A / H exactly. `faces` is the axis whose lowest and highest
+    faces are held and pushed ("x" for a cantilever along X); `along` the direction pushed
+    (the far face moves by -push along it, free in the other two)."""
+    work = Path(workdir or mesh.parent / f"{mesh.stem}-press")
+    work.mkdir(parents=True, exist_ok=True)
+    shutil.copy(mesh, work / "mesh.inp")
+    nodes = nodes_of(mesh)
+    ax = "xyz".index(faces)
+    dof = "xyz".index(along) + 1
+    zs = [p[ax] for p in nodes.values()]
+    z0, z1 = min(zs), max(zs)
+    bottom = sorted(i for i, p in nodes.items() if p[ax] < z0 + tol)
+    top = sorted(i for i, p in nodes.items() if p[ax] > z1 - tol)
+    deck = (
+        "*INCLUDE, INPUT=mesh.inp\n"
+        + nset("NBOT", bottom)
+        + nset("NTOP", top)
+        + f"*MATERIAL, NAME=M\n*ELASTIC\n{E}, {nu}\n"
+        + "*SOLID SECTION, ELSET=EALL, MATERIAL=M\n"
+        + f"*STEP\n*STATIC, SOLVER={solver}\n*BOUNDARY\n"
+        + (slide_bc(nodes, bottom) if slide else "NBOT, 1, 3, 0\n")
+        + f"NTOP, {dof}, {dof}, {-push}\n"
+        + "*NODE PRINT, NSET=NTOP, TOTALS=ONLY\nRF\n*END STEP\n"
+    )
+    (work / "press.inp").write_text(deck)
+    t = time.time()
+    cpus = str(os.cpu_count() or 4)
+    env = dict(os.environ, OMP_NUM_THREADS=cpus, CCX_NPROC_EQUATION_SOLVER=cpus)
+    run = subprocess.run(
+        [CCX, "-i", "press"], cwd=work, env=env, capture_output=True, text=True
+    )
+    seconds = time.time() - t
+    dat = (work / "press.dat").read_text() if (work / "press.dat").exists() else ""
+    m = re.search(r"total force.*?\n\s*\n?\s*([-\dE.+]+)\s+([-\dE.+]+)\s+([-\dE.+]+)", dat, re.S)
+    if run.returncode != 0 or not m:
+        raise SystemExit(f"CalculiX failed:\n{run.stdout[-2000:]}\n{run.stderr[-2000:]}")
+    force = [float(m.group(i)) for i in (1, 2, 3)]
+    return {
+        "mesh": str(mesh),
+        "nodes": len(nodes),
+        "bottom_nodes": len(bottom),
+        "top_nodes": len(top),
+        "length_mm": z1 - z0,
+        "force_N": force,
+        "stiffness_N_per_mm": -force[dof - 1] / push,
+        "solver": solver,
+        "solve_s": round(seconds, 1),
+    }
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
+    ap.add_argument("mesh", type=Path)
+    ap.add_argument("--E", type=float, default=68900.0, help="MPa (default: aluminium)")
+    ap.add_argument("--nu", type=float, default=0.33)
+    ap.add_argument("--push", type=float, default=0.01, help="mm")
+    ap.add_argument("--solver", default="ITERATIVE CHOLESKY", help="SPOOLES, ITERATIVE CHOLESKY, ...")
+    ap.add_argument("--slide", action="store_true", help="bottom held in Z only")
+    a = ap.parse_args()
+    out = press(a.mesh, a.E, a.nu, a.push, solver=a.solver, slide=a.slide)
+    json.dump(out, sys.stdout, indent=2)
+    print()
+
+
+if __name__ == "__main__":
+    main()

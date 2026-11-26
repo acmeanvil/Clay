@@ -1,0 +1,11 @@
+[package]
+name = "clay-view"
+description = "A viewer for Clay designs: re-renders a design script whenever it is saved"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+clay-core = { path = "../clay-core" }
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+png = "0.18"

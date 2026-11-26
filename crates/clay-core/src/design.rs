@@ -408,6 +408,38 @@ mod tests {
     }
 
     #[test]
+    fn sampled_fields_pass_through_their_samples_and_grade_lattices() {
+        // Two samples 20 mm apart: near each, the field is its value.
+        let d = Design::build(
+            "let s = sampled([[0, 0, 0, 0.0], [20, 0, 0, 1.0]], 4);
+             intersection(cuboid([-5, -5, -5], [25, 5, 5]), s - 0.5)",
+        )
+        .unwrap();
+        let v = d.eval(&[[0.0, 0.0, 0.0], [20.0, 0.0, 0.0], [10.0, 0.0, 0.0]]);
+        assert!((v[0] + 0.5).abs() < 0.01, "{v:?}");
+        assert!((v[1] - 0.5).abs() < 0.01, "{v:?}");
+        assert!(v[2].abs() < 0.01, "{v:?}");
+        // A lattice graded along X is denser where the field is 1.
+        let d = Design::build(
+            "let s = sampled([[0, 10, 10, 0.0], [40, 10, 10, 1.0]], 15);
+             intersection(cuboid([0, 0, 0], [40, 20, 20]), gyroid_graded(10, 0.8, 2.4, s))",
+        )
+        .unwrap();
+        let thin = crate::measure(&d, Some(0.4), None, None, None).unwrap();
+        let low = Design::build("intersection(cuboid([0, 0, 0], [40, 20, 20]), gyroid(10, 0.8))")
+            .unwrap();
+        let low = crate::measure(&low, Some(0.4), None, None, None).unwrap();
+        assert!(
+            thin.volume > 1.3 * low.volume,
+            "{} {}",
+            thin.volume,
+            low.volume
+        );
+        // The thickest wall is checked like gyroid's.
+        assert!(Design::build("gyroid_graded(8, 0.5, 3, 0.5)").is_err());
+    }
+
+    #[test]
     fn long_scripts_are_not_cut_short() {
         // Fidget's engine stopped scripts after 50,000 steps: about 400 lattice struts.
         let d = Design::build("let s = sphere(1); let n = 0; for i in 0..40000 { n += i % 3; } s")
