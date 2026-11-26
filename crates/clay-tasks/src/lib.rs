@@ -14,8 +14,8 @@
 //! tol = 0.1
 //! ```
 //!
-//! Check kinds: `size`, `bounds`, `feature`, `inside`, `outside`, `wall`, `volume`, `period`,
-//! `fill` (see [`Check`]).
+//! Check kinds: `size`, `bounds`, `within`, `feature`, `inside`, `outside`, `wall`,
+//! `volume`, `area`, `period`, `fill`, `connected` (see [`Check`]).
 
 use std::fmt::Write as _;
 use std::path::Path;
@@ -86,6 +86,28 @@ pub enum Check {
         upper: [f32; 3],
         period: f32,
         min_match: Option<f32>,
+    },
+    /// Surface area limits, in mm².
+    Area { min: Option<f32>, max: Option<f32> },
+    /// The part lies inside a box (its measured bounds, less `tol`).
+    Within {
+        lower: [f32; 3],
+        upper: [f32; 3],
+        tol: f32,
+    },
+    /// An open path through empty space from `from` to `to`, staying inside the box from
+    /// `lower` to `upper` and at least `clearance` from material all the way (so a channel
+    /// is about `2 × clearance` across or more). Sampled on a grid of `step` mm (default
+    /// 0.5). Clearance is judged from the samples, not the field's value, so a field that
+    /// isn't a true distance can't fool it.
+    Connected {
+        from: [f32; 3],
+        to: [f32; 3],
+        lower: [f32; 3],
+        upper: [f32; 3],
+        clearance: f32,
+        step: Option<f32>,
+        what: Option<String>,
     },
     /// How full a box is (the solid fraction, 0 to 1): tells a lattice from solid or empty.
     Fill {
@@ -364,6 +386,53 @@ fn check_one(c: &Check, d: &Design, m: &Measurement) -> Outcome {
                 detail: format!("measured {:.1} mm³", m.volume),
             }
         }
+        Check::Area { min, max } => {
+            let ok = min.is_none_or(|lo| m.area >= lo) && max.is_none_or(|hi| m.area <= hi);
+            Outcome {
+                label: format!(
+                    "surface area{}{} mm²",
+                    min.map(|x| format!(" ≥ {x}")).unwrap_or_default(),
+                    max.map(|x| format!(" ≤ {x}")).unwrap_or_default()
+                ),
+                pass: ok,
+                detail: format!("measured {:.1} mm²", m.area),
+            }
+        }
+        Check::Within { lower, upper, tol } => Outcome {
+            label: format!("within {} to {} ± {tol}", v(lower), v(upper)),
+            pass: (0..3)
+                .all(|i| m.bounds.min[i] >= lower[i] - tol && m.bounds.max[i] <= upper[i] + tol),
+            detail: format!("measured {} to {}", v(&m.bounds.min), v(&m.bounds.max)),
+        },
+        Check::Connected {
+            from,
+            to,
+            lower,
+            upper,
+            clearance,
+            step,
+            what,
+        } => {
+            let step = step.unwrap_or(0.5);
+            let label = format!(
+                "{} open from {} to {} ({clearance} mm clear)",
+                what.as_deref().unwrap_or("a path"),
+                v(from),
+                v(to)
+            );
+            match connected(d, from, to, lower, upper, *clearance, step) {
+                Ok(()) => Outcome {
+                    label,
+                    pass: true,
+                    detail: "connected".into(),
+                },
+                Err(why) => Outcome {
+                    label,
+                    pass: false,
+                    detail: why,
+                },
+            }
+        }
         Check::Period {
             lower,
             upper,
@@ -466,4 +535,123 @@ pub fn fill(d: &Design, lower: &[f32; 3], upper: &[f32; 3]) -> f32 {
     }
     let inside = d.eval(&pts).iter().filter(|f| **f < 0.0).count();
     inside as f32 / pts.len() as f32
+}
+
+/// Whether empty space joins `from` to `to` inside a box, at least `clearance` from
+/// material all the way: sample a grid, keep the points whose every sample within
+/// `clearance` is empty, and search those (26 neighbours each) from the grid point nearest
+/// `from`.
+pub fn connected(
+    d: &Design,
+    from: &[f32; 3],
+    to: &[f32; 3],
+    lower: &[f32; 3],
+    upper: &[f32; 3],
+    clearance: f32,
+    step: f32,
+) -> Result<(), String> {
+    let n: Vec<usize> = (0..3)
+        .map(|a| ((upper[a] - lower[a]) / step).floor() as usize + 1)
+        .collect();
+    let count = n[0] * n[1] * n[2];
+    if count > 20_000_000 {
+        return Err("the search box is too big for its step".into());
+    }
+    let idx = |i: usize, j: usize, k: usize| (i * n[1] + j) * n[2] + k;
+    let mut pts = Vec::with_capacity(count);
+    for i in 0..n[0] {
+        for j in 0..n[1] {
+            for k in 0..n[2] {
+                pts.push([
+                    lower[0] + i as f32 * step,
+                    lower[1] + j as f32 * step,
+                    lower[2] + k as f32 * step,
+                ]);
+            }
+        }
+    }
+    let empty: Vec<bool> = d.eval(&pts).iter().map(|f| *f > 0.0).collect();
+    // Offsets within the clearance ball, in grid steps.
+    let r = (clearance / step).ceil() as i64;
+    let mut ball = Vec::new();
+    for a in -r..=r {
+        for b in -r..=r {
+            for c in -r..=r {
+                if ((a * a + b * b + c * c) as f32).sqrt() * step <= clearance {
+                    ball.push((a, b, c));
+                }
+            }
+        }
+    }
+    let at = |i: i64, j: i64, k: i64| -> bool {
+        // Outside the box counts as empty: the box only limits where the path may go.
+        if i < 0 || j < 0 || k < 0 || i >= n[0] as i64 || j >= n[1] as i64 || k >= n[2] as i64 {
+            return true;
+        }
+        empty[idx(i as usize, j as usize, k as usize)]
+    };
+    let open = |i: usize, j: usize, k: usize| -> bool {
+        empty[idx(i, j, k)]
+            && ball
+                .iter()
+                .all(|&(a, b, c)| at(i as i64 + a, j as i64 + b, k as i64 + c))
+    };
+    let cell = |p: &[f32; 3]| -> Option<[usize; 3]> {
+        let mut c = [0usize; 3];
+        for a in 0..3 {
+            let t = ((p[a] - lower[a]) / step).round();
+            if t < 0.0 || t as usize >= n[a] {
+                return None;
+            }
+            c[a] = t as usize;
+        }
+        Some(c)
+    };
+    let (Some(s), Some(g)) = (cell(from), cell(to)) else {
+        return Err("a path end is outside the search box".into());
+    };
+    if !open(s[0], s[1], s[2]) {
+        return Err(format!(
+            "not {clearance} mm clear of material at {}",
+            v(from)
+        ));
+    }
+    if !open(g[0], g[1], g[2]) {
+        return Err(format!("not {clearance} mm clear of material at {}", v(to)));
+    }
+    let mut seen = vec![false; count];
+    let mut queue = std::collections::VecDeque::new();
+    seen[idx(s[0], s[1], s[2])] = true;
+    queue.push_back(s);
+    let mut reached = 0usize;
+    while let Some([i, j, k]) = queue.pop_front() {
+        if [i, j, k] == g {
+            return Ok(());
+        }
+        reached += 1;
+        for a in -1i64..=1 {
+            for b in -1i64..=1 {
+                for c in -1i64..=1 {
+                    let (p, q, r) = (i as i64 + a, j as i64 + b, k as i64 + c);
+                    if p < 0 || q < 0 || r < 0 {
+                        continue;
+                    }
+                    let (p, q, r) = (p as usize, q as usize, r as usize);
+                    if p >= n[0] || q >= n[1] || r >= n[2] || seen[idx(p, q, r)] {
+                        continue;
+                    }
+                    seen[idx(p, q, r)] = true;
+                    if open(p, q, r) {
+                        queue.push_back([p, q, r]);
+                    }
+                }
+            }
+        }
+    }
+    Err(format!(
+        "no path: the open space from {} ({} samples) doesn't reach {}",
+        v(from),
+        reached,
+        v(to)
+    ))
 }

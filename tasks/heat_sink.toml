@@ -1,0 +1,40 @@
+id = "heat_sink"
+title = "A heat sink with a surface-area target"
+brief = """
+Design a heat sink to be 3D printed in aluminium:
+
+- A solid base plate 50 × 50 mm and 4 mm thick (Z from 0 to 4), with its lower corner at
+  the origin. Its underside is the flat contact face.
+- Above the base, whatever you choose (fins, pins, a lattice, …), to give at least
+  30,000 mm² of surface area in all.
+- Everything within the base's 50 × 50 mm footprint and no higher than Z = 25.
+- Volume at most 28,000 mm³.
+- Every wall at least 1.2 mm thick.
+"""
+
+[[checks]]
+kind = "within"
+lower = [0, 0, 0]
+upper = [50, 50, 25]
+tol = 0.05
+
+[[checks]]
+kind = "inside"
+what = "the base plate"
+points = [
+  [0.5, 0.5, 0.5], [49.5, 0.5, 0.5], [0.5, 49.5, 0.5], [49.5, 49.5, 0.5], [25, 25, 0.5],
+  [10, 40, 2], [40, 10, 2], [25, 25, 3.5], [3, 47, 3.5], [47, 3, 3.5],
+]
+
+[[checks]]
+kind = "area"
+min = 30000
+
+[[checks]]
+kind = "volume"
+max = 28000
+
+[[checks]]
+kind = "wall"
+min = 1.2
+max_share = 0.01

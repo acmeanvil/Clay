@@ -16,10 +16,14 @@ rules, so follow them in this order.
 - Give exact dimensions in the brief: millimetres, Z up, where the part stands, which
   features to name with `feature()`. Every check must follow from something the brief says.
 - Check kinds and fields are defined by `Check` in `crates/clay-tasks/src/lib.rs`: `size`,
-  `bounds`, `feature`, `inside`, `outside`, `wall`, `volume`, `period`, `fill`. Read it
+  `bounds`, `within`, `feature`, `inside`, `outside`, `wall`, `volume`, `area`, `period`,
+  `fill`, `connected`. Read it
   rather than guessing fields (unknown fields are rejected).
 - Without `resolution`, the task is measured at a quarter of its `wall` minimum. A `wall`
   check already allows 0.02 mm (`clay_core::WALL_TOLERANCE`).
+- Prefer requirements to geometry where the checks allow it: say what the part must do
+  (ports joined by a channel at least so wide, an area under a volume cap) and let the
+  agent choose the construction. `connected`, `area` and `within` exist for this.
 - A volume band that the agent can only reach by measuring is a good test. Make the band
   wide enough that more than one correct design lands in it.
 
