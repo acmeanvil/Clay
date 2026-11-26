@@ -11,7 +11,8 @@
 #   slabs     the free-face inset δ: slabs 1–3 cells thick, and four phases
 #   beams     real-lattice cantilevers (route A) for the comparison
 #   converge  the same at finer meshes: cells and slabs at 0.4 and 0.25 mm, beams at 0.4
-#             (a 0.4 mm beam needs about 30 GB; 0.25 mm about 120 GB)
+#             (a 0.4 mm beam needs about 30 GB)
+#   fine      the 1.5 mm beam at 0.25 mm, on its own (about 120 GB)
 set -uo pipefail
 cd "$(dirname "$0")"
 out="${OUT:-results/m2b}"  # another machine: OUT=results/m2b-<name>, merged later
@@ -45,6 +46,11 @@ for stage in "$@"; do
         slabs --walls 1.0 1.5 2.0 --cells 2 --mesh 0.4
         slabs --walls 1.0 1.5 2.0 --cells 2 --mesh 0.25
         beam --walls 1.0 1.5 2.0 --mesh 0.4
+        ;;
+    fine)
+        # One beam at 0.25 mm, alone: about 120 GB (estimated), so raise WSL's memory in
+        # .wslconfig and run nothing else beside it.
+        beam --walls 1.5 --mesh 0.25
         ;;
     *) fail "unknown stage $stage" ;;
     esac
