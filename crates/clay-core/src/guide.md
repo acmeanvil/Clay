@@ -101,6 +101,10 @@ infill(difference(disc, cut), schwarz_p(10, 1.2), 1.5)
   (between fins or pins, across a slot or a channel), measured the same way. Give
   `min_gap` to see how much is narrower than a minimum, for example so powder can be
   cleared. Open air around the part doesn't count.
+- `measure` also gives **overhangs** for printing without supports, as modelled (Z up):
+  the area facing down more than 45° from vertical (`overhang_angle` to change it), not
+  counting the underside on the build plate, and where the largest are. The roof of a
+  sideways round hole is an overhang.
 - Pick `measure`'s `resolution` from the thinnest wall you need to check: about a quarter
   of it is enough (0.2 mm for a 0.8 mm wall), and the same for a gap. Finer is much slower: halving the
   resolution makes measuring 4 to 8 times slower. Shapes thinner than the resolution can be

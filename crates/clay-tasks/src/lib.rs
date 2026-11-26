@@ -15,7 +15,7 @@
 //! ```
 //!
 //! Check kinds: `size`, `bounds`, `within`, `feature`, `inside`, `outside`, `wall`,
-//! `gap`, `volume`, `area`, `period`, `fill`, `connected` (see [`Check`]).
+//! `gap`, `overhang`, `volume`, `area`, `period`, `fill`, `connected` (see [`Check`]).
 
 use std::fmt::Write as _;
 use std::path::Path;
@@ -84,6 +84,10 @@ pub enum Check {
         max_share: f32,
         tol: Option<f32>,
     },
+    /// Printable without supports as modelled (Z up): at most `max_area` mm² of surface
+    /// faces down more than `angle` degrees from vertical (default 45), not counting the
+    /// underside on the build plate.
+    Overhang { angle: Option<f32>, max_area: f32 },
     /// Volume limits, in mm³.
     Volume { min: Option<f32>, max: Option<f32> },
     /// A lattice repeats every `period` mm along each axis inside a box: at least
@@ -231,6 +235,10 @@ pub fn check(task: &Task, script: &str) -> Report {
         Check::Wall { min, tol, .. } => Some(min - tol.unwrap_or(WALL_TOL)),
         _ => None,
     });
+    let overhang_angle = task.checks.iter().find_map(|c| match c {
+        Check::Overhang { angle, .. } => *angle,
+        _ => None,
+    });
     let gap_limit = task.checks.iter().find_map(|c| match c {
         Check::Gap { min, tol, .. } => Some(min - tol.unwrap_or(WALL_TOL)),
         _ => None,
@@ -240,7 +248,7 @@ pub fn check(task: &Task, script: &str) -> Report {
     let resolution = task
         .resolution
         .or_else(|| min_wall.map(|w| (w / 4.0).min(clay_core::default_resolution(&design.bounds))));
-    let m = match clay_core::measure(&design, resolution, wall_limit, gap_limit) {
+    let m = match clay_core::measure(&design, resolution, wall_limit, gap_limit, overhang_angle) {
         Ok(m) => m,
         Err(e) => {
             return Report {
@@ -423,6 +431,22 @@ fn check_one(c: &Check, d: &Design, m: &Measurement) -> Outcome {
                         ),
                     }
                 }
+            }
+        }
+        Check::Overhang { max_area, .. } => {
+            let o = &m.overhang;
+            Outcome {
+                label: format!("overhangs past {}° from vertical ≤ {max_area} mm²", o.angle),
+                pass: o.area <= *max_area,
+                detail: if o.places.is_empty() {
+                    format!("measured {:.1} mm²", o.area)
+                } else {
+                    format!(
+                        "measured {:.1} mm², the largest around {}",
+                        o.area,
+                        o.places.iter().map(|p| v(p)).collect::<Vec<_>>().join(", ")
+                    )
+                },
             }
         }
         Check::Volume { min, max } => {

@@ -310,4 +310,10 @@ fn gaps_are_reported_against_a_minimum() {
     assert!(!err, "{text}");
     assert!(text.contains("gaps ("), "{text}");
     assert!(text.contains("narrower than 3.5 mm"), "{text}");
+    // The upper plate's underside hangs over open space: 400 mm² of overhang.
+    assert!(
+        text.contains("overhangs (facing down more than 45°"),
+        "{text}"
+    );
+    assert!(text.contains("400.0 mm²"), "{text}");
 }

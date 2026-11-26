@@ -17,6 +17,7 @@ pub use bounds::SEARCH;
 pub use design::{Aabb, BuildError, Design, Feature, PRELUDE};
 pub use export::{Exported, Format, default_export_resolution, export};
 pub use measure::{
-    FeatureStats, Measurement, WALL_TOLERANCE, WallStats, default_resolution, measure, mesh,
+    FeatureStats, Measurement, OVERHANG_ANGLE, Overhang, WALL_TOLERANCE, WallStats,
+    default_resolution, measure, mesh,
 };
 pub use render::{Rendered, Section, VIEW_NAMES, View, render};

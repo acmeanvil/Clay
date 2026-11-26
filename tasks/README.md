@@ -16,7 +16,8 @@ decide pass or fail from the script the agent ends with.
 | [`beam_panel`](beam_panel.toml) | a BCC beam lattice of 288 struts between face sheets, with the strut diameter tuned to a volume band (slow to measure) |
 | [`motor_plate`](motor_plate.toml) | lightening a part too thin for a lattice: the agent must cut windows, keeping rings round the holes and a border |
 | [`manifold`](manifold.toml) | requirements, not geometry: the agent routes channels from one inlet to two outlets, judged by an open path at least 4 mm clear |
-| [`heat_sink`](heat_sink.toml) | requirements, not geometry: any fins, pins or lattice reaching a surface area under a volume cap and a height limit |
+| [`heat_sink`](heat_sink.toml) | requirements, not geometry: any fins, pins or lattice reaching a surface area under a volume cap, a height limit and 1.5 mm gaps |
+| [`manifold_printable`](manifold_printable.toml) | competing requirements: the manifold, printed without supports, so the usual round drilled bores fail (their roofs overhang) |
 
 ## Running a task with an agent
 
@@ -31,7 +32,8 @@ decide pass or fail from the script the agent ends with.
 ## Files
 
 - `<task>.toml`: the brief and the checks (`size`, `bounds`, `feature`, `inside`,
-  `outside`, `wall`, `volume`, `fill`, `period`, `area`, `within`, `connected`; see
+  `outside`, `wall`, `gap`, `overhang`, `volume`, `fill`, `period`, `area`, `within`,
+  `connected`; see
   `crates/clay-tasks/src/lib.rs`).
   Without a `resolution`, a task is measured at a quarter of its minimum wall, as the guide
   tells agents to measure; `wall` allows 0.02 mm for measuring error.

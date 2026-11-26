@@ -1,0 +1,81 @@
+id = "manifold_printable"
+title = "A manifold block that prints without supports"
+brief = """
+Design a manifold block, to be 3D printed in metal standing as modelled (Z up), that splits
+one flow into two:
+
+- A solid block 60 mm in X, 40 mm in Y, 30 mm in Z, with its lower corner at the origin.
+- An inlet port in the -X face (X = 0), 8 mm wide (in Y), centred at Y = 20, Z = 15. Name
+  it `inlet`. The shape of its cross-section is up to you.
+- Two outlet ports 6 mm in diameter in the top face (Z = 30), centred at (X, Y) = (15, 10)
+  and (45, 30). Name them `outlet_1` and `outlet_2`.
+- Inside, route channels so fluid can flow from the inlet to both outlets, every channel
+  at least 6 mm across all the way.
+- No other openings, and every wall at least 3 mm thick.
+- Keep the block solid apart from the channels: its volume must be at least 64,000 mm³.
+- It must print without supports: no surface, inside or out, may face down more than 45°
+  from vertical, apart from the underside resting on the build plate.
+"""
+
+[[checks]]
+kind = "size"
+size = [60, 40, 30]
+tol = 0.1
+
+[[checks]]
+kind = "feature"
+name = "inlet"
+axes = "y"
+center = [20]
+size = [8]
+tol = 0.05
+
+[[checks]]
+kind = "feature"
+name = "outlet_1"
+center = [15, 10]
+size = [6, 6]
+tol = 0.05
+
+[[checks]]
+kind = "feature"
+name = "outlet_2"
+center = [45, 30]
+size = [6, 6]
+tol = 0.05
+
+[[checks]]
+kind = "outside"
+what = "the port mouths"
+points = [[0.2, 20, 15], [0.2, 23.5, 15], [0.2, 16.5, 15], [0.2, 20, 18.5], [0.2, 20, 11.5], [15, 10, 29.8], [45, 30, 29.8]]
+
+[[checks]]
+kind = "connected"
+what = "flow to outlet 1"
+from = [0, 20, 15]
+to = [15, 10, 30]
+lower = [0, 0, 0]
+upper = [60, 40, 30]
+clearance = 2.0
+
+[[checks]]
+kind = "connected"
+what = "flow to outlet 2"
+from = [0, 20, 15]
+to = [45, 30, 30]
+lower = [0, 0, 0]
+upper = [60, 40, 30]
+clearance = 2.0
+
+[[checks]]
+kind = "volume"
+min = 64000
+
+[[checks]]
+kind = "wall"
+min = 3.0
+max_share = 0.01
+
+[[checks]]
+kind = "overhang"
+max_area = 5

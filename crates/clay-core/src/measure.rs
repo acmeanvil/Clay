@@ -227,6 +227,8 @@ pub struct Measurement {
     /// Gap widths: the empty space between surfaces that face each other (between fins,
     /// across a hole or a channel), measured like walls. `None` if no surfaces face.
     pub gap: Option<WallStats>,
+    /// Surface facing down more steeply than an angle, which needs supports to print.
+    pub overhang: Overhang,
     pub features: Vec<FeatureStats>,
 }
 
@@ -246,6 +248,80 @@ fn mesh_stats(mesh: &Mesh) -> Option<(Aabb, f32, f32)> {
     Some((bounds, volume.abs() as f32, area as f32))
 }
 
+/// The usual limit for printing without supports: surfaces up to 45° from vertical.
+pub const OVERHANG_ANGLE: f32 = 45.0;
+/// Facets within this many degrees of the limit count as at it: a 45° face meshes as
+/// facets a little either side.
+const OVERHANG_SLACK: f32 = 2.0;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Overhang {
+    /// Surfaces more than this many degrees from vertical, facing down, count.
+    pub angle: f32,
+    /// Their area, in mm², not counting the underside resting on the build plate (the
+    /// part's lowest level).
+    pub area: f32,
+    /// Up to five places (2 mm apart or more) with the largest overhanging facets.
+    pub places: Vec<[f32; 3]>,
+}
+
+/// Downward-facing surface steeper than `angle` from vertical, above the build plate.
+fn overhang(shape: &JitShape, mesh: &Mesh, angle: f32, cell: f32) -> Overhang {
+    let floor = mesh
+        .vertices
+        .iter()
+        .map(|v| v.z)
+        .fold(f32::INFINITY, f32::min);
+    let limit = (angle + OVERHANG_SLACK).min(90.0).to_radians().sin();
+    // Candidates by the triangle's own normal, whichever way it winds (the mesher's
+    // triangles don't all wind alike); then which way is out comes from the field.
+    let mut candidates: Vec<(f32, Vector3<f32>)> = Vec::new();
+    for t in &mesh.triangles {
+        let (a, b, c) = (mesh.vertices[t.x], mesh.vertices[t.y], mesh.vertices[t.z]);
+        let cross = (b - a).cross(&(c - a));
+        let len = cross.norm();
+        let centre = (a + b + c) / 3.0;
+        if len > 0.0 && (cross.z / len).abs() > limit && centre.z > floor + cell {
+            candidates.push((len / 2.0, centre));
+        }
+    }
+    let pts: Vec<Vector3<f32>> = candidates.iter().map(|c| c.1).collect();
+    let tape = shape.ez_grad_slice_tape();
+    let outward: Vec<Option<Vector3<f32>>> = pts
+        .par_chunks(4096)
+        .map_init(JitShape::new_grad_slice_eval, |eval, chunk| {
+            normals(eval, &tape, chunk)
+        })
+        .flatten()
+        .collect();
+    let mut area = 0.0f64;
+    let mut found: Vec<(f32, Vector3<f32>)> = Vec::new();
+    for ((a, p), n) in candidates.into_iter().zip(outward) {
+        if n.is_some_and(|n| n.z < -limit) {
+            area += a as f64;
+            found.push((a, p));
+        }
+    }
+    found.sort_by(|p, q| q.0.total_cmp(&p.0));
+    let mut places: Vec<[f32; 3]> = Vec::new();
+    for (_, p) in &found {
+        if places.len() == 5 {
+            break;
+        }
+        if places
+            .iter()
+            .all(|q| (Vector3::from(*q) - *p).norm() >= 2.0)
+        {
+            places.push([p.x, p.y, p.z]);
+        }
+    }
+    Overhang {
+        angle,
+        area: area as f32,
+        places,
+    }
+}
+
 /// How far a measured wall may fall short of what was built before it counts as thinner,
 /// in mm: a wall built at exactly 1.0 mm measures about 0.995 mm in places.
 pub const WALL_TOLERANCE: f32 = 0.02;
@@ -257,6 +333,7 @@ pub fn measure(
     resolution: Option<f32>,
     min_wall: Option<f32>,
     min_gap: Option<f32>,
+    overhang_angle: Option<f32>,
 ) -> Result<Measurement, String> {
     let resolution = resolution.unwrap_or_else(|| default_resolution(&design.bounds));
     let (part, cell) = mesh(&design.tree, &design.bounds, resolution)?;
@@ -278,6 +355,12 @@ pub fn measure(
         cell,
         bounds.radius() * 2.0,
         min_gap,
+    );
+    let overhang = overhang(
+        &design.shape(),
+        &part,
+        overhang_angle.unwrap_or(OVERHANG_ANGLE),
+        cell,
     );
     let mut features = Vec::new();
     for f in &design.features {
@@ -302,6 +385,7 @@ pub fn measure(
         triangles: part.triangles.len(),
         wall,
         gap,
+        overhang,
         features,
     })
 }
@@ -587,7 +671,7 @@ mod tests {
     #[test]
     fn a_plate_has_exact_size_volume_and_wall() {
         let d = Design::build("cuboid([0, 0, 0], [40, 20, 3])").unwrap();
-        let m = measure(&d, Some(0.2), Some(2.0), None).unwrap();
+        let m = measure(&d, Some(0.2), Some(2.0), None, None).unwrap();
         close(m.bounds.min[0], 0.0, 0.01);
         close(m.bounds.max[0], 40.0, 0.01);
         close(m.bounds.max[2], 3.0, 0.01);
@@ -608,7 +692,7 @@ mod tests {
                difference(cuboid([0, 0, 0], [30, 14, 6]), h)"#,
         )
         .unwrap();
-        let m = measure(&d, None, None, None).unwrap();
+        let m = measure(&d, None, None, None, None).unwrap();
         let h = &m.features[0];
         assert_eq!(h.name, "hole");
         close(h.bounds.center()[0], 12.5, 0.02);
@@ -620,7 +704,7 @@ mod tests {
     fn gyroid_walls_come_out_near_what_was_asked() {
         let d =
             Design::build("intersection(cuboid([0, 0, 0], [24, 24, 24]), gyroid(8, 0.8))").unwrap();
-        let m = measure(&d, Some(0.15), Some(0.6), None).unwrap();
+        let m = measure(&d, Some(0.15), Some(0.6), None, None).unwrap();
         let w = m.wall.unwrap();
         close(w.median, 0.8, 0.08);
         assert!(w.p5 > 0.6, "{w:?}");
@@ -637,7 +721,7 @@ mod tests {
             "union(cuboid([0, 0, 0], [10, 10, 10]), cuboid([4.75, 0, 10], [5.25, 10, 14]))",
         )
         .unwrap();
-        let m = measure(&d, Some(0.05), Some(0.8), None).unwrap();
+        let m = measure(&d, Some(0.05), Some(0.8), None, None).unwrap();
         let w = m.wall.unwrap();
         close(w.min, 0.5, 0.03);
         let (_, share, places) = w.below.unwrap();
@@ -655,7 +739,7 @@ mod tests {
             ("shell(scale(sphere(10), [0.5, 1, 1]), 1.5)", false),
         ] {
             let d = Design::build(script).unwrap();
-            let w = measure(&d, Some(0.2), Some(1.5), None)
+            let w = measure(&d, Some(0.2), Some(1.5), None, None)
                 .unwrap()
                 .wall
                 .unwrap();
@@ -669,7 +753,7 @@ mod tests {
     #[test]
     fn scaling_by_a_negative_factor_mirrors() {
         let d = Design::build("scale(cuboid([1, 0, 0], [5, 4, 4]), [-1, 1, 1])").unwrap();
-        let m = measure(&d, Some(0.2), None, None).unwrap();
+        let m = measure(&d, Some(0.2), None, None, None).unwrap();
         close(m.bounds.min[0], -5.0, 0.02);
         close(m.bounds.max[0], -1.0, 0.02);
         close(m.volume, 64.0, 0.5);
@@ -681,7 +765,7 @@ mod tests {
         // faces, so this measured 52.9 × 49.9 × 20.4 mm.
         let d =
             Design::build("intersection(cuboid([0, 0, 0], [42, 42, 14]), gyroid(7, 0.8))").unwrap();
-        let m = measure(&d, Some(0.5), None, None).unwrap();
+        let m = measure(&d, Some(0.5), None, None, None).unwrap();
         for i in 0..3 {
             assert!(m.bounds.min[i] > -0.1, "{}", m.bounds);
         }
@@ -696,7 +780,7 @@ mod tests {
     #[test]
     fn strut_is_a_round_bar_with_round_ends() {
         let d = Design::build("strut([0, 0, 0], [10, 0, 0], 1)").unwrap();
-        let m = measure(&d, Some(0.1), Some(2.0), None).unwrap();
+        let m = measure(&d, Some(0.1), Some(2.0), None, None).unwrap();
         close(m.bounds.min[0], -1.0, 0.03);
         close(m.bounds.max[0], 11.0, 0.03);
         close(m.bounds.size()[1], 2.0, 0.03);
@@ -706,7 +790,7 @@ mod tests {
         // A point strut is a ball; a strut with no radius is refused.
         let ball = Design::build("strut([1, 2, 3], [1, 2, 3], 2)").unwrap();
         close(
-            measure(&ball, Some(0.1), None, None)
+            measure(&ball, Some(0.1), None, None, None)
                 .unwrap()
                 .bounds
                 .center()[2],
@@ -722,7 +806,7 @@ mod tests {
         let d =
             Design::build("union(cuboid([0, 0, 0], [20, 20, 2]), cuboid([0, 0, 5], [20, 20, 7]))")
                 .unwrap();
-        let g = measure(&d, Some(0.2), None, Some(3.5))
+        let g = measure(&d, Some(0.2), None, Some(3.5), None)
             .unwrap()
             .gap
             .unwrap();
@@ -731,10 +815,39 @@ mod tests {
         let d =
             Design::build("difference(cuboid([0, 0, 0], [20, 20, 10]), hole([10, 10], 4, -1, 11))")
                 .unwrap();
-        let g = measure(&d, Some(0.1), None, None).unwrap().gap.unwrap();
+        let g = measure(&d, Some(0.1), None, None, None)
+            .unwrap()
+            .gap
+            .unwrap();
         close(g.median, 4.0, 0.03);
         // A lone convex part has no facing surfaces.
         let d = Design::build("sphere(5)").unwrap();
-        assert!(measure(&d, Some(0.2), None, None).unwrap().gap.is_none());
+        assert!(
+            measure(&d, Some(0.2), None, None, None)
+                .unwrap()
+                .gap
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn overhangs_are_found_above_the_build_plate() {
+        // A block standing on the plate has none; a horizontal round bore through it has a
+        // roof; a teardrop bore (45° roof) has none; a shelf sticking out has its underside.
+        let block = "cuboid([0, 0, 0], [20, 20, 20])";
+        let m = |s: &str| measure(&Design::build(s).unwrap(), Some(0.2), None, None, None).unwrap();
+        assert!(m(block).overhang.area < 0.5, "{:?}", m(block).overhang);
+        let bore = format!("difference({block}, rotate_y(cylinder([-10, 10], 3, -1, 21), 90))");
+        // The roof within 45° of straight up: a quarter of the bore's 377 mm².
+        let o = m(&bore).overhang;
+        assert!(o.area > 70.0 && o.area < 110.0, "{o:?}");
+        let tear = format!(
+            "difference({block}, intersection(cuboid([-1, 0, 0], [21, 20, 20]), \
+             min(sqrt(square(y - 10) + square(z - 10)) - 3, \
+             max((abs(y - 10) + z - 10) / sqrt(2.0) - 3, 10 + 3 / sqrt(2.0) - z))))"
+        );
+        assert!(m(&tear).overhang.area < 2.0, "{:?}", m(&tear).overhang);
+        let shelf = format!("union({block}, cuboid([20, 0, 15], [30, 20, 20]))");
+        close(m(&shelf).overhang.area, 200.0, 2.0);
     }
 }

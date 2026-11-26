@@ -126,6 +126,9 @@ struct MeasureRequest {
     /// A minimum gap in mm (the empty space between surfaces that face each other, such
     /// as between fins or across a channel): reports how much is narrower, and where.
     min_gap: Option<f32>,
+    /// For printing without supports (Z up, as modelled): surfaces facing down more than
+    /// this many degrees from vertical count as overhangs (default 45).
+    overhang_angle: Option<f32>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -383,8 +386,8 @@ impl Clay {
         description = "Measure a built design exactly (from a mesh): bounds, size, volume, \
             surface area, wall thickness (min, percentiles, and where it's thin; with \
             `min_wall`, how much is thinner than that), gaps between facing surfaces (with \
-            `min_gap`, how much is narrower) and every named feature's bounds, center and \
-            size. Units mm.",
+            `min_gap`, how much is narrower), overhangs that would need supports to print \
+            (Z up) and every named feature's bounds, center and size. Units mm.",
         annotations(read_only_hint = true)
     )]
     async fn measure(
@@ -396,16 +399,21 @@ impl Clay {
             Err(e) => return fail(e),
         };
         let (res, min_wall, min_gap) = (req.resolution, req.min_wall, req.min_gap);
+        let angle = req.overhang_angle;
+        if angle.is_some_and(|a| !(0.0..=90.0).contains(&a)) {
+            return fail("overhang_angle must be between 0 and 90 degrees");
+        }
         if res.is_some_and(|r| r.is_nan() || r <= 0.0) {
             return fail("resolution must be a positive number of mm");
         }
         // Same rule as clay-check: a few hundredths short of the minimum is measuring error.
         let limit = min_wall.map(|w| w - clay_core::WALL_TOLERANCE);
         let gap_limit = min_gap.map(|g| g - clay_core::WALL_TOLERANCE);
-        let measured = match blocking(move || clay_core::measure(&d, res, limit, gap_limit)).await {
-            Ok(m) => m,
-            Err(e) => return fail(e),
-        };
+        let measured =
+            match blocking(move || clay_core::measure(&d, res, limit, gap_limit, angle)).await {
+                Ok(m) => m,
+                Err(e) => return fail(e),
+            };
         let m = match measured {
             Ok(m) => m,
             Err(e) => return fail(format!("Measure failed: {e}")),
@@ -457,6 +465,26 @@ impl Clay {
                 t.push_str("gaps: no surfaces face each other, so nothing is narrower\n")
             }
             None => {}
+        }
+        let o = &m.overhang;
+        if o.places.is_empty() {
+            t.push_str(&format!(
+                "overhangs (facing down more than {}° from vertical, above the build plate): \
+                 none\n",
+                o.angle
+            ));
+        } else {
+            t.push_str(&format!(
+                "overhangs (facing down more than {}° from vertical, above the build plate): \
+                 {:.1} mm², the largest around {}\n",
+                o.angle,
+                o.area,
+                o.places
+                    .iter()
+                    .map(|p| v3(*p))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
         }
         if !m.features.is_empty() {
             t.push_str("features:\n");
