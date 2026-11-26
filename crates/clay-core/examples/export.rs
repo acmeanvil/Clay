@@ -5,8 +5,13 @@
 //! ```sh
 //! cargo run --release -p clay-core --example export -- part.rhai part.stl [resolution]
 //! cargo run --release -p clay-core --example export -- part.rhai part.inp [cell]
+//! cargo run --release -p clay-core --example export -- part.rhai part.inp 0.5 0,0,0,64,20,20
+//! cargo run --release -p clay-core --example export -- lattice.rhai cell.inp 0.5 0,0,0,10,10,10 xyz
 //! cargo run --release -p clay-core --example export -- part.rhai part.json
 //! ```
+//!
+//! A window (x0,y0,z0,x1,y1,z1) meshes only that box, cut flat; with axes after it, the
+//! window is one period of a lattice along them, meshed periodic (a unit cell).
 //!
 //! `.json` writes the design's construction (see `clay_core::record`), from which
 //! `experiments/brep/brep.py` builds exact Open CASCADE solids.
@@ -52,7 +57,30 @@ fn main() {
             std::process::exit(1);
         });
         let t = std::time::Instant::now();
-        let mesh = clay_core::TetMesh::build(&design, cell).unwrap_or_else(|e| {
+        // An optional window, "x0,y0,z0,x1,y1,z1": mesh only that box (a periodic cell).
+        let window = args.get(3).map(|w| {
+            let v: Vec<f32> = w
+                .split(',')
+                .map(|c| c.trim().parse().expect("a window like 0,0,0,10,10,10"))
+                .collect();
+            assert_eq!(v.len(), 6, "a window like 0,0,0,10,10,10");
+            clay_core::Aabb {
+                min: [v[0], v[1], v[2]],
+                max: [v[3], v[4], v[5]],
+            }
+        });
+        // With a window, the axes along which it is one period of a lattice: "xyz", "xy".
+        let periodic: [bool; 3] = args.get(4).map_or([false; 3], |p| {
+            std::array::from_fn(|a| p.contains(["x", "y", "z"][a]))
+        });
+        let mesh = match &window {
+            Some(w) if periodic.iter().any(|&p| p) => {
+                clay_core::TetMesh::build_periodic(&design, cell, w, periodic)
+            }
+            Some(w) => clay_core::TetMesh::build_window(&design, cell, w),
+            None => clay_core::TetMesh::build(&design, cell),
+        }
+        .unwrap_or_else(|e| {
             eprintln!("{e}");
             std::process::exit(1);
         });

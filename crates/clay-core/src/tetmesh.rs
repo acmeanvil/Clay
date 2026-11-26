@@ -26,7 +26,7 @@ use fidget::shape::EzShape;
 use fidget::types::Grad;
 use rayon::prelude::*;
 
-use crate::design::Design;
+use crate::design::{Aabb, Design};
 
 /// Grid points nearer the surface than this share of a cell are moved onto it, so the
 /// pieces cut from tetrahedra are never slivers. (0.15 left 1–2% of a gyroid's
@@ -65,13 +65,64 @@ const KUHN: [[usize; 4]; 6] = [
 impl TetMesh {
     /// Mesh a design with grid cells of `cell` mm.
     pub fn build(design: &Design, cell: f32) -> Result<TetMesh, String> {
+        Self::mesh(design, cell, None, [false; 3])
+    }
+
+    /// Mesh only the part of a design inside `window`, a box whose sides are whole
+    /// numbers of grid cells, cut off flat at its faces (points on them stay on them).
+    pub fn build_window(design: &Design, cell: f32, window: &Aabb) -> Result<TetMesh, String> {
+        Self::mesh(design, cell, Some(window), [false; 3])
+    }
+
+    /// A window of a lattice one period wide along the `periodic` axes, meshed so that its
+    /// opposite faces along them match node for node (a periodic unit cell, for
+    /// homogenisation): each point on a far face is its near twin moved by the period, and
+    /// every decision near a face looks across it, as the lattice does.
+    pub fn build_periodic(
+        design: &Design,
+        cell: f32,
+        window: &Aabb,
+        periodic: [bool; 3],
+    ) -> Result<TetMesh, String> {
+        Self::mesh(design, cell, Some(window), periodic)
+    }
+
+    fn mesh(
+        design: &Design,
+        cell: f32,
+        window: Option<&Aabb>,
+        periodic: [bool; 3],
+    ) -> Result<TetMesh, String> {
         if cell.is_nan() || cell <= 0.0 {
             return Err("the cell size must be positive".into());
         }
-        let b = &design.bounds;
-        let lo: [f32; 3] = std::array::from_fn(|a| b.min[a] - cell);
-        let n: [usize; 3] =
-            std::array::from_fn(|a| ((b.max[a] + cell - lo[a]) / cell).ceil() as usize + 1);
+        let (lo, n): ([f32; 3], [usize; 3]) = match window {
+            None => {
+                let b = &design.bounds;
+                let lo: [f32; 3] = std::array::from_fn(|a| b.min[a] - cell);
+                let n =
+                    std::array::from_fn(|a| ((b.max[a] + cell - lo[a]) / cell).ceil() as usize + 1);
+                (lo, n)
+            }
+            Some(w) => {
+                let size = w.size();
+                let n: [usize; 3] = std::array::from_fn(|a| (size[a] / cell).round() as usize + 1);
+                if (0..3).any(|a| {
+                    n[a] < 2 || ((n[a] - 1) as f32 * cell - size[a]).abs() > 1e-4 * size[a]
+                }) {
+                    return Err(format!(
+                        "the window's sides ({} × {} × {} mm) must be whole numbers of {cell} mm cells",
+                        size[0], size[1], size[2]
+                    ));
+                }
+                (w.min, n)
+            }
+        };
+        // Axes along which a grid point is on the window's faces, and must stay there.
+        let fixed = |v: usize| -> [bool; 3] {
+            let ijk = [v % n[0], (v / n[0]) % n[1], v / (n[0] * n[1])];
+            std::array::from_fn(|a| window.is_some() && (ijk[a] == 0 || ijk[a] == n[a] - 1))
+        };
         let count = n[0] * n[1] * n[2];
         if count > 60_000_000 {
             return Err(format!(
@@ -80,6 +131,39 @@ impl TetMesh {
             ));
         }
         let id = |i: usize, j: usize, k: usize| (i + n[0] * (j + n[1] * k)) as u32;
+        let periodic: [bool; 3] = std::array::from_fn(|a| periodic[a] && window.is_some());
+        let period: [f32; 3] = std::array::from_fn(|a| (n[a] - 1) as f32 * cell);
+        // The grid point at (i, j, k), which may lie past a periodic face: its index (the
+        // twin's, on the near side) and the shift from the twin to where the point is.
+        let nb = |ijk: [isize; 3]| -> Option<(usize, [f32; 3])> {
+            let mut idx = [0usize; 3];
+            let mut shift = [0.0f32; 3];
+            for a in 0..3 {
+                if periodic[a] {
+                    let m = (n[a] - 1) as isize;
+                    let w = ijk[a].rem_euclid(m);
+                    idx[a] = w as usize;
+                    shift[a] = ((ijk[a] - w) / m) as f32 * period[a];
+                } else if ijk[a] < 0 || ijk[a] >= n[a] as isize {
+                    return None;
+                } else {
+                    idx[a] = ijk[a] as usize;
+                }
+            }
+            Some((id(idx[0], idx[1], idx[2]) as usize, shift))
+        };
+        let ijk_of = |v: usize| -> [isize; 3] {
+            [
+                (v % n[0]) as isize,
+                ((v / n[0]) % n[1]) as isize,
+                (v / (n[0] * n[1])) as isize,
+            ]
+        };
+        // A point on a far periodic face is a copy of its twin.
+        let copy = |v: usize| -> Option<(usize, [f32; 3])> {
+            let (t, shift) = nb(ijk_of(v))?;
+            (t != v).then_some((t, shift))
+        };
         let mut pos: Vec<[f32; 3]> = Vec::with_capacity(count);
         for k in 0..n[2] {
             for j in 0..n[1] {
@@ -94,6 +178,27 @@ impl TetMesh {
         }
         let shape = design.shape();
         let mut f = field(&shape, &pos);
+        let twins: Vec<(usize, usize, [f32; 3])> = if periodic.iter().any(|&p| p) {
+            (0..count)
+                .filter_map(|v| copy(v).map(|(t, s)| (v, t, s)))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let follow = |pos: &mut Vec<[f32; 3]>, f: &mut Vec<f32>| {
+            for &(v, t, shift) in &twins {
+                pos[v] = std::array::from_fn(|a| pos[t][a] + shift[a]);
+                f[v] = f[t];
+            }
+        };
+        follow(&mut pos, &mut f);
+        let is_copy: Vec<bool> = {
+            let mut c = vec![false; count];
+            for &(v, ..) in &twins {
+                c[v] = true;
+            }
+            c
+        };
 
         // Snap: grid points within SNAP cells of the surface move onto it (by Newton
         // steps; a box's field is a max of faces, so near an edge one step only reaches one
@@ -102,7 +207,7 @@ impl TetMesh {
         // Near means by distance, estimated as |f| / |grad f|: a lattice's field isn't a
         // distance, so its value alone would snap from farther in some designs than others.
         let candidates: Vec<usize> = (0..count)
-            .filter(|&v| f[v].is_finite() && f[v].abs() < 4.0 * cell)
+            .filter(|&v| !is_copy[v] && f[v].is_finite() && f[v].abs() < 4.0 * cell)
             .collect();
         let cpos: Vec<[f32; 3]> = candidates.iter().map(|&v| pos[v]).collect();
         let near: Vec<usize> = candidates
@@ -110,16 +215,21 @@ impl TetMesh {
             .zip(gradient(&shape, &cpos))
             .filter_map(|(&v, g)| {
                 let (value, grad) = g?;
+                let keep = fixed(v);
+                let grad: [f32; 3] = std::array::from_fn(|a| if keep[a] { 0.0 } else { grad[a] });
                 let len = (grad[0] * grad[0] + grad[1] * grad[1] + grad[2] * grad[2]).sqrt();
                 (len > 1e-6 && value.abs() / len < SNAP * cell).then_some(v)
             })
             .collect();
         let mut moved: Vec<[f32; 3]> = near.iter().map(|&v| pos[v]).collect();
         let mut value: Vec<f32> = near.iter().map(|&v| f[v]).collect();
+        let masks: Vec<[bool; 3]> = near.iter().map(|&v| fixed(v)).collect();
         for _ in 0..4 {
             let steps = gradient(&shape, &moved);
-            for (p, g) in moved.iter_mut().zip(&steps) {
+            for ((p, g), keep) in moved.iter_mut().zip(&steps).zip(&masks) {
                 if let Some((v, grad)) = g {
+                    let grad: [f32; 3] =
+                        std::array::from_fn(|a| if keep[a] { 0.0 } else { grad[a] });
                     let len2 = grad[0] * grad[0] + grad[1] * grad[1] + grad[2] * grad[2];
                     if len2 > 1e-12 {
                         let s = v / len2;
@@ -181,19 +291,14 @@ impl TetMesh {
                 if !is_snapped.contains_key(&v) {
                     continue;
                 }
-                let (i, j, k) = (v % n[0], (v / n[0]) % n[1], v / (n[0] * n[1]));
+                let at = ijk_of(v);
                 for d in &steps {
-                    let (a, b, c) = (i as isize + d[0], j as isize + d[1], k as isize + d[2]);
-                    if a < 0 || b < 0 || c < 0 {
+                    let Some((q, shift)) = nb(std::array::from_fn(|x| at[x] + d[x])) else {
                         continue;
-                    }
-                    let (a, b, c) = (a as usize, b as usize, c as usize);
-                    if a >= n[0] || b >= n[1] || c >= n[2] {
-                        continue;
-                    }
-                    let q = id(a, b, c) as usize;
+                    };
                     if f[q] > 0.0 {
-                        let (p, r) = (pos[v], pos[q]);
+                        let p = pos[v];
+                        let r: [f32; 3] = std::array::from_fn(|x| pos[q][x] + shift[x]);
                         for t in [0.2, 0.45] {
                             probes.push(std::array::from_fn(|x| p[x] + t * (r[x] - p[x])));
                             owner.push(si);
@@ -238,29 +343,33 @@ impl TetMesh {
                 if !is_snapped.contains_key(&v) {
                     continue;
                 }
-                let (i, j, k) = (v % n[0], (v / n[0]) % n[1], v / (n[0] * n[1]));
+                let at = ijk_of(v);
                 // The eight cubes around the point.
                 for c in 0..8usize {
-                    let (ci, cj, ck) = (
-                        i as isize - (c & 1) as isize,
-                        j as isize - ((c >> 1) & 1) as isize,
-                        k as isize - ((c >> 2) & 1) as isize,
-                    );
-                    if ci < 0 || cj < 0 || ck < 0 {
+                    let origin = [
+                        at[0] - (c & 1) as isize,
+                        at[1] - ((c >> 1) & 1) as isize,
+                        at[2] - ((c >> 2) & 1) as isize,
+                    ];
+                    let corners: Option<Vec<(usize, [f32; 3])>> = (0..8usize)
+                        .map(|c| {
+                            nb([
+                                origin[0] + (c & 1) as isize,
+                                origin[1] + ((c >> 1) & 1) as isize,
+                                origin[2] + ((c >> 2) & 1) as isize,
+                            ])
+                            .map(|(u, s)| (u, std::array::from_fn(|x| pos[u][x] + s[x])))
+                        })
+                        .collect();
+                    let Some(corners) = corners else {
                         continue;
-                    }
-                    let (ci, cj, ck) = (ci as usize, cj as usize, ck as usize);
-                    if ci + 1 >= n[0] || cj + 1 >= n[1] || ck + 1 >= n[2] {
-                        continue;
-                    }
-                    let corner =
-                        |c: usize| id(ci + (c & 1), cj + ((c >> 1) & 1), ck + ((c >> 2) & 1));
+                    };
                     for (t, sign) in KUHN.iter().zip(kuhn_sign) {
-                        let tet = t.map(corner);
-                        if !tet.contains(&(v as u32)) {
+                        if !t.iter().any(|&c| corners[c].0 == v) {
                             continue;
                         }
-                        let vol = sign * signed_volume(&pos, tet);
+                        let tet = t.map(|c| corners[c].0 as u32);
+                        let vol = sign * volume_of(t.map(|c| corners[c].1));
                         if vol < KEEP * full {
                             let worst = tet
                                 .iter()
@@ -284,6 +393,7 @@ impl TetMesh {
                 }
             }
         }
+        follow(&mut pos, &mut f);
         let inside = |v: u32| f[v as usize] <= 0.0;
 
         // The tetrahedra of every cube with any part inside.
@@ -323,7 +433,22 @@ impl TetMesh {
                 }
             }
         }
-        let crossings = bisect(&shape, &list, &pos, &f);
+        // An edge in a far periodic face is found on its twin, so the two match exactly.
+        let back: Vec<[f32; 3]> = list
+            .iter()
+            .map(|&(a, b)| {
+                let (pa, pb) = (ijk_of(a as usize), ijk_of(b as usize));
+                std::array::from_fn(|x| {
+                    let far = n[x] as isize - 1;
+                    if periodic[x] && pa[x] == far && pb[x] == far {
+                        period[x]
+                    } else {
+                        0.0
+                    }
+                })
+            })
+            .collect();
+        let crossings = bisect(&shape, &list, &pos, &f, &back);
         let mut nodes = pos;
         for (key, p) in list.iter().zip(crossings) {
             // A crossing next to a node already on the surface is that node.
@@ -623,7 +748,10 @@ fn prism(b: [u32; 3], t: [u32; 3], out: &mut Vec<[u32; 4]>) {
 }
 
 fn signed_volume(nodes: &[[f32; 3]], t: [u32; 4]) -> f32 {
-    let p = t.map(|i| nodes[i as usize]);
+    volume_of(t.map(|i| nodes[i as usize]))
+}
+
+fn volume_of(p: [[f32; 3]; 4]) -> f32 {
     let u: [f32; 3] = std::array::from_fn(|i| p[1][i] - p[0][i]);
     let v: [f32; 3] = std::array::from_fn(|i| p[2][i] - p[0][i]);
     let w: [f32; 3] = std::array::from_fn(|i| p[3][i] - p[0][i]);
@@ -702,14 +830,20 @@ fn gradient(shape: &JitShape, pts: &[[f32; 3]]) -> Vec<Option<(f32, [f32; 3])>> 
 
 /// For each edge (one end inside, f <= 0; the other outside), the point between where the
 /// field changes sign, by bisection.
-fn bisect(shape: &JitShape, edges: &[(u32, u32)], pos: &[[f32; 3]], f: &[f32]) -> Vec<[f32; 3]> {
+fn bisect(
+    shape: &JitShape,
+    edges: &[(u32, u32)],
+    pos: &[[f32; 3]],
+    f: &[f32],
+    back: &[[f32; 3]],
+) -> Vec<[f32; 3]> {
     // (inside end, outside end) for each edge.
     let mut lo: Vec<[f32; 3]> = Vec::with_capacity(edges.len());
     let mut hi: Vec<[f32; 3]> = Vec::with_capacity(edges.len());
-    for &(a, b) in edges {
+    for (&(a, b), s) in edges.iter().zip(back) {
         let (i, o) = if f[a as usize] <= 0.0 { (a, b) } else { (b, a) };
-        lo.push(pos[i as usize]);
-        hi.push(pos[o as usize]);
+        lo.push(std::array::from_fn(|x| pos[i as usize][x] - s[x]));
+        hi.push(std::array::from_fn(|x| pos[o as usize][x] - s[x]));
     }
     for _ in 0..BISECT {
         let mids: Vec<[f32; 3]> = lo
@@ -728,7 +862,8 @@ fn bisect(shape: &JitShape, edges: &[(u32, u32)], pos: &[[f32; 3]], f: &[f32]) -
     }
     lo.iter()
         .zip(&hi)
-        .map(|(p, q)| std::array::from_fn(|i| (p[i] + q[i]) / 2.0))
+        .zip(back)
+        .map(|((p, q), s)| std::array::from_fn(|i| (p[i] + q[i]) / 2.0 + s[i]))
         .collect()
 }
 
@@ -822,6 +957,60 @@ mod tests {
         assert!(
             thin * 2000 < inner,
             "{thin} of {inner} away from the box's faces"
+        );
+    }
+
+    #[test]
+    fn a_periodic_cell_matches_across_its_faces() {
+        // Every node on a far face has a twin on the near face, for several walls and
+        // meshes (single-precision noise in the field once made rare near-threshold points
+        // snap on one face and not the other), and the faces are flat. A box cut instead
+        // chamfers the edges where its faces cut the sheets (1.3% of the material here).
+        let w = Aabb {
+            min: [0.0; 3],
+            max: [10.0; 3],
+        };
+        for (wall, cell) in [(1.0, 0.5), (1.5, 0.5), (2.0, 0.4), (1.0, 0.25)] {
+            let d = Design::build(&format!(
+                "intersection(cuboid([-50, -50, -50], [60, 60, 60]), gyroid(10, {wall}))"
+            ))
+            .unwrap();
+            let m = TetMesh::build_periodic(&d, cell, &w, [true; 3]).unwrap();
+            let key = |p: [f32; 3]| p.map(|c| (c * 1e4).round() as i64);
+            let all: std::collections::HashSet<[i64; 3]> =
+                m.nodes.iter().map(|p| key(*p)).collect();
+            for a in 0..3 {
+                let far: Vec<[f32; 3]> = m
+                    .nodes
+                    .iter()
+                    .copied()
+                    .filter(|p| p[a] > 10.0 - 1e-5)
+                    .collect();
+                assert!(far.len() > 100, "{}", far.len());
+                for p in far {
+                    let mut q = p;
+                    q[a] -= 10.0;
+                    assert!(
+                        all.contains(&key(q)),
+                        "wall {wall}, cell {cell}: no twin for {p:?}"
+                    );
+                }
+            }
+            assert!(
+                m.nodes
+                    .iter()
+                    .all(|p| p.iter().all(|&c| (-1e-5..=10.0 + 1e-5).contains(&c)))
+            );
+        }
+        let d =
+            Design::build("intersection(cuboid([-50, -50, -50], [60, 60, 60]), gyroid(10, 1.5))")
+                .unwrap();
+        // Within 1% of the volume at fine cells (460.0 mm³).
+        let m = TetMesh::build_periodic(&d, 0.5, &w, [true; 3]).unwrap();
+        assert!((m.volume() - 460.0).abs() < 4.6, "{}", m.volume());
+        assert!(
+            TetMesh::build_window(&d, 0.3, &w).is_err(),
+            "10 mm isn't a whole number of 0.3 mm cells"
         );
     }
 
