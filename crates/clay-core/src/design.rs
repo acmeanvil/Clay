@@ -155,7 +155,7 @@ impl Design {
                      `{name}([a, b, c, …])` ({pos})"
                 ))
             }
-            e => BuildError::Script(e.to_string()),
+            e => BuildError::Script(with_hint(e.to_string())),
         })?;
         let type_name = value.type_name().to_string();
         let tree = value
@@ -209,6 +209,27 @@ impl Design {
 const SCRIPT_TIME_LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// Fidget's Rhai engine, plus `feature()` and Clay's prelude.
+/// Add what to do to Rhai errors that don't say (both from the fourth live run).
+fn with_hint(e: String) -> String {
+    let hint = if e.contains("cannot compare Tree types") {
+        Some(
+            "x, y, z and shapes are fields over all of space, so `if`, `<` and `==` can't \
+             test them; combine fields with min, max, abs and the booleans instead",
+        )
+    } else if e.contains("Variable not found") && e.contains("in call to function") {
+        Some(
+            "a `fn` sees only its arguments (and x, y, z), not `let` variables from outside \
+             it; pass them in as arguments",
+        )
+    } else {
+        None
+    };
+    match hint {
+        Some(h) => format!("{e}\n({h})"),
+        None => e,
+    }
+}
+
 fn engine(named: Arc<Mutex<Vec<(String, Tree)>>>) -> rhai::Engine {
     let mut engine = fidget::rhai::engine();
     // Fidget stops scripts after 50,000 steps, which a lattice of a few hundred struts
@@ -228,6 +249,30 @@ fn engine(named: Arc<Mutex<Vec<(String, Tree)>>>) -> rhai::Engine {
             shape
         },
     );
+    // Fidget's `square` of any number, and `sqrt`, `sin` and the like of a whole number,
+    // gave a field, so a script comparing the result (`if sqrt(square(dx) + square(dy)) <
+    // r`) failed with "cannot compare Tree types" (fourth live run, Haiku). Numbers in,
+    // numbers out.
+    engine.register_fn("square", |v: f64| v * v);
+    engine.register_fn("square", |v: i64| (v as f64) * (v as f64));
+    type Unary = fn(f64) -> f64;
+    let whole: [(&str, Unary); 12] = [
+        ("sqrt", f64::sqrt),
+        ("sin", f64::sin),
+        ("cos", f64::cos),
+        ("tan", f64::tan),
+        ("asin", f64::asin),
+        ("acos", f64::acos),
+        ("atan", f64::atan),
+        ("exp", f64::exp),
+        ("ln", f64::ln),
+        ("floor", f64::floor),
+        ("ceil", f64::ceil),
+        ("round", f64::round),
+    ];
+    for (name, f) in whole {
+        engine.register_fn(name, move |v: i64| f(v as f64));
+    }
     let ast = engine.compile(PRELUDE).expect("the prelude compiles");
     let module = rhai::Module::eval_ast_as_new(rhai::Scope::new(), &ast, &engine)
         .expect("the prelude evaluates");
@@ -345,6 +390,19 @@ mod tests {
             .err()
             .unwrap();
         assert!(e.to_string().contains("one array of any number"), "{e}");
+        let e = Design::build("if x > 0 { sphere(1) } else { sphere(2) }")
+            .err()
+            .unwrap();
+        assert!(e.to_string().contains("fields over all of space"), "{e}");
+        let e = Design::build("let r = 2; fn ball() { sphere(r) } ball()")
+            .err()
+            .unwrap();
+        assert!(e.to_string().contains("pass them in as arguments"), "{e}");
+        // Numbers in, numbers out: these used to give fields, which can't be compared.
+        let d = Design::build(
+            "let d = sqrt(square(3) + square(4.0)); if d < sin(1) + 5 { sphere(d) } else { sphere(1) }",
+        );
+        assert!(d.is_ok(), "{:?}", d.err());
         let d = Design::build("let s = []; for i in 0..13 { s.push(sphere(1)); } union(s)");
         assert!(d.is_ok());
     }

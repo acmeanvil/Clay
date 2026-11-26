@@ -211,10 +211,13 @@ fn errors_come_back_as_tool_errors() {
     assert!(err && text.contains("intersect it with a solid"), "{text}");
     let (err, text, _) = s.call("render", json!({"design": "d9"}));
     assert!(err && text.contains("no design \"d9\""), "{text}");
+    // Failed builds use up their ids (d1, d2), and say so when asked for.
+    let (err, text, _) = s.call("render", json!({"design": "d1"}));
+    assert!(err && text.contains("\"d1\" didn't build"), "{text}");
     s.call("build", json!({"script": "sphere(5)"}));
-    let (err, text, _) = s.call("render", json!({"design": "d1", "view": "sideways"}));
+    let (err, text, _) = s.call("render", json!({"design": "d3", "view": "sideways"}));
     assert!(err && text.contains("use one of iso, front"), "{text}");
-    let (err, text, _) = s.call("export", json!({"design": "d1", "path": "part.step"}));
+    let (err, text, _) = s.call("export", json!({"design": "d3", "path": "part.step"}));
     assert!(err && text.contains(".stl or .3mf"), "{text}");
 }
 
@@ -238,4 +241,56 @@ fn a_wall_built_at_the_minimum_is_not_reported_thin() {
         text.contains("nothing is thinner than 1 mm") || text.contains("isolated spots"),
         "{text}"
     );
+}
+
+/// The tool text of a raw `tools/call` response.
+fn text_of(v: &Value) -> String {
+    v["result"]["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["text"].as_str())
+        .collect()
+}
+
+#[test]
+fn a_measure_sent_with_its_build_waits_for_it() {
+    // In the fourth live run every model sent `build` and `measure` in one turn, guessing
+    // the id, and got "there is no design" because the measure ran first.
+    let dir = std::env::temp_dir();
+    let mut s = Server::start(&dir);
+    let slow = "let s = []; for i in 0..200 { s.push(sphere(#{ center: [i * 0.1, 0, 0], radius: 2 })); } union(s)";
+    let calls = [
+        ("build", json!({"script": slow})),
+        ("measure", json!({"design": "d1", "resolution": 0.5})),
+        ("build", json!({"script": "cuboid([0, 0, 0], [1, 1, 1]"})),
+        ("render", json!({"design": "d2"})),
+        ("measure", json!({"design": "d3"})),
+    ];
+    let mut ids = Vec::new();
+    for (name, args) in &calls {
+        s.next += 1;
+        ids.push(s.next);
+        s.send(
+            json!({"jsonrpc": "2.0", "id": s.next, "method": "tools/call",
+                      "params": {"name": name, "arguments": args}}),
+        );
+    }
+    let mut replies = std::collections::HashMap::new();
+    while replies.len() < ids.len() {
+        let mut line = String::new();
+        assert!(s.stdout.read_line(&mut line).unwrap() > 0, "server closed");
+        let v: Value = serde_json::from_str(&line).unwrap();
+        if let Some(id) = v["id"].as_u64() {
+            replies.insert(id, v);
+        }
+    }
+    let reply = |k: usize| &replies[&ids[k]];
+    assert!(text_of(reply(0)).starts_with("Built d1."), "{}", reply(0));
+    assert!(text_of(reply(1)).contains("measured at"), "{}", reply(1));
+    assert_eq!(reply(2)["result"]["isError"], true);
+    let failed = text_of(reply(3));
+    assert!(failed.contains("\"d2\" didn't build"), "{failed}");
+    let missing = text_of(reply(4));
+    assert!(missing.contains("there is no design \"d3\""), "{missing}");
 }

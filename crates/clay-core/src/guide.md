@@ -7,7 +7,8 @@ surface. Booleans never fail, and lattices are just more fields.
 **Units are millimetres. Z is up.** Points are arrays: `[x, y]` or `[x, y, z]`.
 `x`, `y` and `z` are the coordinates themselves, so `sqrt(x*x + y*y) - 5` is an infinite
 cylinder of radius 5. Rhai has `let`, `if`, `for`, arrays, `fn` definitions and comments
-(`//`); numbers may be integers or decimals.
+(`//`); numbers may be integers or decimals. `if` and comparisons work on numbers, not on
+fields, and a `fn` sees only its arguments, not `let` variables from outside it.
 
 ## Solids
 
@@ -101,7 +102,7 @@ infill(difference(disc, cut), schwarz_p(10, 1.2), 1.5)
   resolution makes measuring 4 to 8 times slower. Shapes thinner than the resolution can be
   missed.
 - Measuring takes longer the more surface a part has: a part of a few hundred struts takes
-  10 to 30 s. Measure coarser while you iterate, and at the full resolution at the end.
+  10 to 20 s. Measure coarser while you iterate, and at the full resolution at the end.
 - Lattice walls and volumes come out only approximately as asked; when a requirement is
   tight (a volume range, a minimum wall), measure and adjust the cell size, the lattice
   wall and the skin until it's met.

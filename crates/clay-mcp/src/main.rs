@@ -2,10 +2,12 @@
 //! `measure` and `export`. An agent writes a design script, builds it, looks at renders,
 //! checks measurements and exports a mesh.
 //!
-//! Built designs are kept in memory by id (`d1`, `d2`, …) for the life of the process.
+//! Built designs are kept in memory by id (`d1`, `d2`, …) for the life of the process. An
+//! id is given out when `build` is called, in call order, so an agent that sends `build`
+//! and `measure` together (guessing the id) gets the measurement once the build is done.
 //! Exports are written relative to the working directory the server was started in.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -25,27 +27,53 @@ const MAX_SIZE: u32 = 1536;
 #[derive(Default)]
 struct Store {
     designs: HashMap<String, Arc<Design>>,
+    /// Builds that failed, with the reason, so a call that asked for one can say why.
+    failed: HashMap<String, String>,
+    /// Builds still running.
+    pending: HashSet<String>,
     order: Vec<String>,
     next: u64,
 }
 
 impl Store {
-    fn add(&mut self, d: Design) -> String {
+    /// Give out the next id for a build that is starting.
+    fn reserve(&mut self) -> String {
         self.next += 1;
         let id = format!("d{}", self.next);
-        self.designs.insert(id.clone(), Arc::new(d));
-        self.order.push(id.clone());
+        self.pending.insert(id.clone());
+        id
+    }
+
+    /// Record how the build `id` ended.
+    fn finish(&mut self, id: &str, result: Result<Design, String>) {
+        self.pending.remove(id);
+        match result {
+            Ok(d) => {
+                self.designs.insert(id.to_string(), Arc::new(d));
+            }
+            Err(e) => {
+                self.failed.insert(id.to_string(), e);
+            }
+        }
+        self.order.push(id.to_string());
         if self.order.len() > KEEP {
             let old = self.order.remove(0);
             self.designs.remove(&old);
+            self.failed.remove(&old);
         }
-        id
     }
 }
+
+/// Longest a call waits for a build, sent alongside it, to start.
+const WAIT_FOR_START: std::time::Duration = std::time::Duration::from_secs(2);
+/// Longest a call waits for a build of the design it names.
+const WAIT_FOR_BUILD: std::time::Duration = std::time::Duration::from_secs(120);
 
 #[derive(Clone)]
 struct Clay {
     store: Arc<Mutex<Store>>,
+    /// Woken whenever a build starts or finishes.
+    built: Arc<tokio::sync::Notify>,
     cwd: PathBuf,
     tool_router: ToolRouter<Self>,
 }
@@ -128,21 +156,52 @@ impl Clay {
     fn new(cwd: PathBuf) -> Self {
         Clay {
             store: Arc::default(),
+            built: Arc::default(),
             cwd,
             tool_router: Self::tool_router(),
         }
     }
 
-    fn design(&self, id: &str) -> Result<Arc<Design>, String> {
-        self.store
-            .lock()
-            .unwrap()
-            .designs
-            .get(id.trim())
-            .cloned()
-            .ok_or_else(|| {
-                format!("there is no design \"{id}\"; build one first (ids look like d1)")
-            })
+    /// The design `id`, waiting for its build if it's still running.
+    async fn design(&self, id: &str) -> Result<Arc<Design>, String> {
+        let id = id.trim();
+        let start = tokio::time::Instant::now();
+        let deadline = start + WAIT_FOR_BUILD;
+        loop {
+            let notified = self.built.notified();
+            tokio::pin!(notified);
+            {
+                let store = self.store.lock().unwrap();
+                if let Some(d) = store.designs.get(id) {
+                    return Ok(d.clone());
+                }
+                if let Some(e) = store.failed.get(id) {
+                    return Err(format!(
+                        "design \"{id}\" didn't build, so there is nothing to use: {e}"
+                    ));
+                }
+                // An id not given out yet may belong to a build sent in the same turn
+                // that hasn't started: wait a moment for it.
+                let ahead = id
+                    .strip_prefix('d')
+                    .and_then(|n| n.parse::<u64>().ok())
+                    .is_some_and(|n| n > store.next);
+                let starting = ahead && tokio::time::Instant::now() < start + WAIT_FOR_START;
+                if !store.pending.contains(id) && !starting {
+                    return Err(format!(
+                        "there is no design \"{id}\"; build one first (ids look like d1)"
+                    ));
+                }
+                // Register for the wake-up before letting go of the lock, so a build
+                // that finishes in between isn't missed.
+                notified.as_mut().enable();
+            }
+            // Wake at least every WAIT_FOR_START, to give up on ids no build claimed.
+            let wake = deadline.min(tokio::time::Instant::now() + WAIT_FOR_START);
+            if tokio::time::timeout_at(wake, notified).await.is_err() && wake == deadline {
+                return Err(format!("design \"{id}\" is still building; try again"));
+            }
+        }
     }
 }
 
@@ -174,13 +233,18 @@ impl Clay {
         &self,
         Parameters(req): Parameters<BuildRequest>,
     ) -> Result<CallToolResult, ErrorData> {
-        let built = match blocking(move || Design::build(&req.script)).await {
-            Ok(b) => b,
-            Err(e) => return fail(e),
-        };
+        let id = self.store.lock().unwrap().reserve();
+        self.built.notify_waiters();
+        let built = blocking(move || Design::build(&req.script))
+            .await
+            .and_then(|b| b.map_err(|e| format!("Build failed: {e}")));
         let d = match built {
             Ok(d) => d,
-            Err(e) => return fail(format!("Build failed: {e}")),
+            Err(e) => {
+                self.store.lock().unwrap().finish(&id, Err(e.clone()));
+                self.built.notify_waiters();
+                return fail(e);
+            }
         };
         let mut text = format!(
             "approximate bounds (within about 2 mm; `measure` gives exact ones): {} to {}, \
@@ -199,7 +263,8 @@ impl Clay {
                     .join(", "),
             );
         }
-        let id = self.store.lock().unwrap().add(d);
+        self.store.lock().unwrap().finish(&id, Ok(d));
+        self.built.notify_waiters();
         ok(vec![ContentBlock::text(format!("Built {id}.\n{text}"))])
     }
 
@@ -214,7 +279,7 @@ impl Clay {
         &self,
         Parameters(req): Parameters<RenderRequest>,
     ) -> Result<CallToolResult, ErrorData> {
-        let d = match self.design(&req.design) {
+        let d = match self.design(&req.design).await {
             Ok(d) => d,
             Err(e) => return fail(e),
         };
@@ -299,7 +364,7 @@ impl Clay {
         &self,
         Parameters(req): Parameters<MeasureRequest>,
     ) -> Result<CallToolResult, ErrorData> {
-        let d = match self.design(&req.design) {
+        let d = match self.design(&req.design).await {
             Ok(d) => d,
             Err(e) => return fail(e),
         };
@@ -389,7 +454,7 @@ impl Clay {
         &self,
         Parameters(req): Parameters<ExportRequest>,
     ) -> Result<CallToolResult, ErrorData> {
-        let d = match self.design(&req.design) {
+        let d = match self.design(&req.design).await {
             Ok(d) => d,
             Err(e) => return fail(e),
         };

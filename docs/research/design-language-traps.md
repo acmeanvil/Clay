@@ -43,6 +43,10 @@ these kinds of trap:
 | `intersection(cuboid([0, 0, 0], [42, 42, 14]), gyroid(7, 0.8))` (while writing `beam_panel`, 2026-11-25) | `measure` said 52.9 × 49.9 × 20.4 mm: Fidget's mesher leaves a cell's vertex wherever the surface's planes meet, even millimetres outside the cell, at the sharp edges where sheets meet box faces. Bounds, volume, walls and exported files were all affected | **fixed**: `mesh()` projects vertices more than a tenth of a cell off the surface back onto it (from their neighbours' middle if over two cells off); now within 0.06 mm at 0.5 mm cells |
 | `strut` with a zero length, or a radius of 0 | a ball; an error | no trap |
 | `strut` takes a radius, `hole` a diameter | two conventions side by side | guide names each argument; watch in live runs |
+| `square(3.0)`, `sqrt(4)`, `sin(1)` (from the [fourth live run](../runs/2026-11-25-fourth-run.md)) | a field, not a number, so comparing the result failed: "cannot compare Tree types" | **fixed**: numbers in, numbers out |
+| `if x > 0 { … }` | "cannot compare Tree types during function tracing" | error now says fields can't be tested, and to use min, max, abs |
+| a `fn` using a `let` from outside it | "Variable not found" | error and guide say to pass it as an argument |
+| `union` of more than 8 shapes (third live run) | "Function not found: union (Tree, …)" | error and guide give the array form |
 
 ### Lattice density, measured
 
