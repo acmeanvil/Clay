@@ -4,9 +4,8 @@
 simulation in the loop.**
 
 > **Status: milestone 1 done** ([v0.1.0](docs/milestone-1.md)); milestone 2 (Clay to
-> Puzzle) in progress. The geometry MCP server and the test design tasks work (implicit
-> geometry only, no Open CASCADE yet), and agents pass them ([live runs](docs/runs/README.md)).
-> Most of this README describes
+> Puzzle) has [first results](docs/milestone-2.md); first versions of exact B-rep, fields
+> from simulation and a viewer exist ([roadmap](docs/roadmap.md)). Most of this README describes
 > what Clay is intended to be, and may change as the prototypes progress.
 
 ## What Clay is meant to be
@@ -123,6 +122,7 @@ model as images with lg-agent's Claude, OpenAI and Google models (looking_glass 
 - [Design-language traps](docs/research/design-language-traps.md): where a script can
   build without complaint but not be what it asks for, how to look for that, and what's
   been fixed.
+- [Roadmap](docs/roadmap.md), [milestone 1](docs/milestone-1.md) and [milestone 2](docs/milestone-2.md): where each step stands.
 - [Live runs](docs/runs/README.md): what agents did with the test design tasks, and what
   changed because of it.
 

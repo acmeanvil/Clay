@@ -57,8 +57,11 @@ def beam(
     push: float = 0.01,
     work: Path | None = None,
     samples: int = 0,
+    g_star: float | None = None,
 ) -> dict:
-    """Stiffness (N/mm) of the homogenised cantilever; lengths in mm, E* in MPa."""
+    """Stiffness (N/mm) of the homogenised cantilever; lengths in mm, E* in MPa. With
+    `g_star` (MPa), the core is cubic, as a gyroid is (E1 = E2 = E3 = E*, nu, and its own
+    shear modulus), instead of isotropic."""
     work = Path(work or tempfile.mkdtemp(prefix="clay-homog-"))
     work.mkdir(parents=True, exist_ok=True)
     step = work / "beam.step"
@@ -102,6 +105,15 @@ def beam(
     eff = add_library_material(p, "aluminium_6061_t6", name="Homogenised gyroid")
     eff.properties["youngs_modulus"] = qty(e_star, "MPa")
     eff.properties["poissons_ratio"] = qty(nu_star, "1")
+    if g_star is not None:
+        from puzzle.model.schema import MaterialModels, OrthotropicElasticity
+
+        e, g = e_star * 1e6, g_star * 1e6
+        eff.models = MaterialModels(
+            orthotropic_elasticity=OrthotropicElasticity(
+                e1=e, e2=e, e3=e, nu12=nu_star, nu13=nu_star, nu23=nu_star, g12=g, g13=g, g23=g
+            )
+        )
     mesh = p.add(MeshRecipe(name="Tets", global_size=qty(size, "mm"), element_order=2))
     comp = p.add(
         Component(
@@ -141,6 +153,7 @@ def beam(
     force = total(run.results, run.mesh, "reaction_force", "B/Tip")["total"]
     sampled = von_mises_samples(run, plate, length, width, height, samples) if samples else None
     return {
+        "G_star_MPa": g_star,
         "samples": sampled,
         "E_star_MPa": e_star,
         "nu_star": nu_star,
@@ -184,6 +197,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
     ap.add_argument("--E", type=float, required=True, help="effective modulus, MPa")
     ap.add_argument("--nu", type=float, default=0.3)
+    ap.add_argument("--G", type=float, help="shear modulus, MPa: a cubic core instead of isotropic")
     ap.add_argument("--length", type=float, default=60.0)
     ap.add_argument("--width", type=float, default=20.0)
     ap.add_argument("--height", type=float, default=20.0)
@@ -193,7 +207,7 @@ def main() -> None:
     ap.add_argument("--out", type=Path, help="write the last result here as JSON")
     a = ap.parse_args()
     for size in a.size:
-        out = beam(a.E, a.nu, a.length, a.width, a.height, a.plate, size, samples=a.samples)
+        out = beam(a.E, a.nu, a.length, a.width, a.height, a.plate, size, samples=a.samples, g_star=a.G)
         shown = {k: v for k, v in out.items() if k != "samples"}
         if out["samples"]:
             shown["samples"] = len(out["samples"])

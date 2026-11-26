@@ -1,0 +1,3 @@
+{"case": "beam", "along": 6, "across": 2, "wall_mm": 1.0, "mesh_mm": 0.5, "tetrahedra": 785846, "k_N_per_mm": 1065.549, "solve_s": 960.6}
+{"case": "beam", "along": 6, "across": 2, "wall_mm": 1.5, "mesh_mm": 0.5, "tetrahedra": 957316, "k_N_per_mm": 1898.1999999999998, "solve_s": 1467.4}
+{"case": "beam", "along": 6, "across": 2, "wall_mm": 2.0, "mesh_mm": 0.5, "tetrahedra": 1082980, "k_N_per_mm": 3307.145, "solve_s": 1258.2}

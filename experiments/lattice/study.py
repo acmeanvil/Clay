@@ -123,6 +123,34 @@ union(cuboid([0, 0, 0], [{PLATE}, {side}, {side}]), core, cuboid([{PLATE + lengt
     }
 
 
+def shear(wall: float, mesh: float, work: Path, cells: int = 2, e_star: float | None = None) -> dict:
+    """Shear: the sandwich's bottom held, its top plate pushed along X. With `e_star`, the
+    same for a solid block of that isotropic material (nu 0.3), the core's size, in place
+    of the lattice: the ratio shows how well an isotropic E* carries the lattice's shear."""
+    script, core, h = specimen(cells, wall)
+    if e_star is None:
+        name = f"shear_c{cells}_w{wall}_m{mesh}"
+        material = (ES, NU)
+    else:
+        name = f"shear_solid_c{cells}_E{round(e_star)}_m{mesh}"
+        script = f"cuboid([0, 0, 0], [{core}, {core}, {core}])"
+        material = (e_star, 0.3)
+    rhai = work / f"{name}.rhai"
+    rhai.write_text(script)
+    meshed = export(rhai, work / f"{name}.inp", mesh)
+    pressed = ccx.press(work / f"{name}.inp", *material, faces="z", along="x", workdir=work / name)
+    return {
+        "case": "shear",
+        "cells": cells,
+        "wall_mm": wall,
+        "solid_E_star": e_star,
+        "mesh_mm": mesh,
+        "tetrahedra": meshed["tetrahedra"],
+        "k_N_per_mm": pressed["stiffness_N_per_mm"],
+        "solve_s": pressed["solve_s"],
+    }
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
     ap.add_argument("--cells", type=int, nargs="+", default=[2])
@@ -131,6 +159,8 @@ def main() -> None:
     ap.add_argument("--work", type=Path, default=Path("/tmp/clay-lattice"))
     ap.add_argument("--out", type=Path, help="append results here, one JSON per line")
     ap.add_argument("--beam", action="store_true", help="the cantilever instead of the cubes")
+    ap.add_argument("--shear", action="store_true", help="shear the cubes instead")
+    ap.add_argument("--solid", type=float, nargs="*", help="with --shear: solid blocks of these E*")
     a = ap.parse_args()
     a.work.mkdir(parents=True, exist_ok=True)
 
@@ -141,6 +171,13 @@ def main() -> None:
             with open(a.out, "a") as f:
                 f.write(line + "\n")
 
+    if a.shear:
+        for e in a.solid or []:
+            emit(shear(0.0, a.mesh[0], a.work, a.cells[0], e_star=e))
+        if a.solid is None or not a.solid:
+            for wall in a.walls:
+                emit(shear(wall, a.mesh[0], a.work, a.cells[0]))
+        return
     if a.beam:
         for wall in a.walls:
             for mesh in a.mesh:

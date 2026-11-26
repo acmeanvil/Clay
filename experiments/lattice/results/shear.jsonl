@@ -1,0 +1,4 @@
+{"case": "shear", "cells": 2, "wall_mm": 1.0, "solid_E_star": null, "mesh_mm": 0.5, "tetrahedra": 309870, "k_N_per_mm": 17298.97, "solve_s": 175.7}
+{"case": "shear", "cells": 2, "wall_mm": 1.5, "solid_E_star": null, "mesh_mm": 0.5, "tetrahedra": 367120, "k_N_per_mm": 30987.01, "solve_s": 368.9}
+{"case": "shear", "cells": 2, "wall_mm": 0.0, "solid_E_star": 7501.5, "mesh_mm": 0.5, "tetrahedra": 384000, "k_N_per_mm": 21655.13, "solve_s": 97.0}
+{"case": "shear", "cells": 2, "wall_mm": 0.0, "solid_E_star": 13716.1, "mesh_mm": 0.5, "tetrahedra": 384000, "k_N_per_mm": 39595.27, "solve_s": 101.7}

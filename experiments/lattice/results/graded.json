@@ -1,0 +1,22 @@
+{
+  "uniform_wall": 1.5,
+  "graded_walls": [
+    0.8,
+    2.496
+  ],
+  "core_volume_uniform": 10962.1,
+  "core_volume_graded": 9901.4,
+  "uniform": {
+    "k_N_per_mm": 1898.1999999999998,
+    "tetrahedra": 957316,
+    "volume": 12600.1,
+    "solve_s": 1471.4
+  },
+  "graded": {
+    "k_N_per_mm": 2248.582,
+    "tetrahedra": 889138,
+    "volume": 11548.2,
+    "solve_s": 1543.0
+  },
+  "stiffness_gain": 1.1845864503213572
+}
