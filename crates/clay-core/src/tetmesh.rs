@@ -6,8 +6,9 @@
 //!
 //! 1. Sample the field on a grid of cubes, each split into six tetrahedra along its main
 //!    diagonal (Kuhn's split, which neighbouring cubes share, so the mesh conforms).
-//! 2. Move grid points very close to the surface onto it, so cut tetrahedra are never
-//!    slivers (as in isosurface stuffing).
+//! 2. Move grid points close to the surface onto it, so cut tetrahedra are never
+//!    slivers (as in isosurface stuffing), undoing any move that would flatten a grid
+//!    tetrahedron. [`TetMesh::quality`] reports the result's shape.
 //! 3. Keep tetrahedra inside the part; cut those the surface crosses, with each crossing
 //!    found on the field itself, and split the pieces (tetrahedra and prisms) into
 //!    tetrahedra by a lowest-index rule that neighbours agree on.
@@ -27,10 +28,19 @@ use rayon::prelude::*;
 
 use crate::design::Design;
 
-/// Grid points nearer the surface than this share of a cell are moved onto it.
-const SNAP: f32 = 0.15;
+/// Grid points nearer the surface than this share of a cell are moved onto it, so the
+/// pieces cut from tetrahedra are never slivers. (0.15 left 1–2% of a gyroid's
+/// tetrahedra with a dihedral angle under 10°; 0.4, with the guards [`KEEP`] and [`DEEP`],
+/// a fifth as many, nearly all where a box cuts the lattice's sheets.)
+const SNAP: f32 = 0.4;
 /// Bisection steps placing each crossing on the surface.
 const BISECT: usize = 8;
+/// A grid tetrahedron flattened below this share of its volume by snapping is a sign of
+/// points snapped toward each other; the longest of its snaps is undone.
+const KEEP: f32 = 0.3;
+/// A snapped point's grid edge that runs this far inside the part (a share of a cell)
+/// shows the point is at a sharp edge (see where it's used).
+const DEEP: f32 = 0.2;
 
 pub struct TetMesh {
     /// Node positions, mm.
@@ -89,8 +99,20 @@ impl TetMesh {
         // steps; a box's field is a max of faces, so near an edge one step only reaches one
         // face) and then count as on it (f = 0). A point the steps don't bring onto the
         // surface stays where it was, with its own value.
-        let near: Vec<usize> = (0..count)
-            .filter(|&v| f[v].is_finite() && f[v].abs() < SNAP * cell)
+        // Near means by distance, estimated as |f| / |grad f|: a lattice's field isn't a
+        // distance, so its value alone would snap from farther in some designs than others.
+        let candidates: Vec<usize> = (0..count)
+            .filter(|&v| f[v].is_finite() && f[v].abs() < 4.0 * cell)
+            .collect();
+        let cpos: Vec<[f32; 3]> = candidates.iter().map(|&v| pos[v]).collect();
+        let near: Vec<usize> = candidates
+            .iter()
+            .zip(gradient(&shape, &cpos))
+            .filter_map(|(&v, g)| {
+                let (value, grad) = g?;
+                let len = (grad[0] * grad[0] + grad[1] * grad[1] + grad[2] * grad[2]).sqrt();
+                (len > 1e-6 && value.abs() / len < SNAP * cell).then_some(v)
+            })
             .collect();
         let mut moved: Vec<[f32; 3]> = near.iter().map(|&v| pos[v]).collect();
         let mut value: Vec<f32> = near.iter().map(|&v| f[v]).collect();
@@ -108,14 +130,158 @@ impl TetMesh {
             value = field(&shape, &moved);
         }
         let on = 1e-3 * cell;
+        // (point, where it was, its value there, how far it moved)
+        let mut snapped: Vec<(usize, [f32; 3], f32, f32)> = Vec::new();
         for ((&v, p), fa) in near.iter().zip(&moved).zip(&value) {
             let start = pos[v];
             let dist =
                 ((p[0] - start[0]).powi(2) + (p[1] - start[1]).powi(2) + (p[2] - start[2]).powi(2))
                     .sqrt();
             if fa.abs() < on && dist < 2.0 * SNAP * cell {
+                snapped.push((v, pos[v], f[v], dist));
                 pos[v] = *p;
                 f[v] = 0.0;
+            }
+        }
+        let mut is_snapped: HashMap<usize, usize> =
+            snapped.iter().enumerate().map(|(i, s)| (s.0, i)).collect();
+        let restore = |s: usize,
+                       pos: &mut Vec<[f32; 3]>,
+                       f: &mut Vec<f32>,
+                       is_snapped: &mut HashMap<usize, usize>| {
+            let (v, start, value, _) = snapped[s];
+            if is_snapped.remove(&v).is_some() {
+                pos[v] = start;
+                f[v] = value;
+            }
+        };
+
+        // A snapped point counts as the crossing on each of its grid edges to a point
+        // outside. That is right where the edge leaves the part at once, and wrong near a
+        // sharp edge, where a point snapped onto one face can have a grid edge that runs on
+        // inside the part to the other face: using the point there cuts the edge off, and
+        // can pinch the part. So sample each such grid edge a little way out, and undo
+        // the snap where it is still inside.
+        let steps: Vec<[isize; 3]> = [
+            [1, 0, 0],
+            [0, 1, 0],
+            [0, 0, 1],
+            [1, 1, 0],
+            [1, 0, 1],
+            [0, 1, 1],
+            [1, 1, 1],
+        ]
+        .iter()
+        .flat_map(|d| [*d, d.map(|c| -c)])
+        .collect();
+        for _ in 0..3 {
+            let mut probes: Vec<[f32; 3]> = Vec::new();
+            let mut owner: Vec<usize> = Vec::new();
+            for (si, &(v, ..)) in snapped.iter().enumerate() {
+                if !is_snapped.contains_key(&v) {
+                    continue;
+                }
+                let (i, j, k) = (v % n[0], (v / n[0]) % n[1], v / (n[0] * n[1]));
+                for d in &steps {
+                    let (a, b, c) = (i as isize + d[0], j as isize + d[1], k as isize + d[2]);
+                    if a < 0 || b < 0 || c < 0 {
+                        continue;
+                    }
+                    let (a, b, c) = (a as usize, b as usize, c as usize);
+                    if a >= n[0] || b >= n[1] || c >= n[2] {
+                        continue;
+                    }
+                    let q = id(a, b, c) as usize;
+                    if f[q] > 0.0 {
+                        let (p, r) = (pos[v], pos[q]);
+                        for t in [0.2, 0.45] {
+                            probes.push(std::array::from_fn(|x| p[x] + t * (r[x] - p[x])));
+                            owner.push(si);
+                        }
+                    }
+                }
+            }
+            // Inside by more than DEEP (as a distance, |f| / |grad f|): a curved surface
+            // dips under a nearly tangent edge by much less.
+            let deep = DEEP * cell;
+            let values = gradient(&shape, &probes);
+            let mut undo: Vec<usize> = owner
+                .iter()
+                .zip(&values)
+                .filter(|(_, g)| {
+                    g.is_some_and(|(v, d)| {
+                        v < 0.0 && -v > deep * (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt()
+                    })
+                })
+                .map(|(s, _)| *s)
+                .collect();
+            undo.dedup();
+            if undo.is_empty() {
+                break;
+            }
+            for s in undo {
+                restore(s, &mut pos, &mut f, &mut is_snapped);
+            }
+        }
+
+        // Points snapped toward each other can flatten a grid tetrahedron, and then the
+        // pieces cut from it. Undo the longest snap in any tetrahedron left thinner than
+        // KEEP of its volume, until none is.
+        let full = cell * cell * cell / 6.0;
+        let unit: Vec<[f32; 3]> = (0..8)
+            .map(|c| [(c & 1) as f32, ((c >> 1) & 1) as f32, ((c >> 2) & 1) as f32])
+            .collect();
+        let kuhn_sign = KUHN.map(|t| signed_volume(&unit, t.map(|c| c as u32)).signum());
+        for _ in 0..8 {
+            let mut undo: Vec<usize> = Vec::new();
+            for &(v, ..) in &snapped {
+                if !is_snapped.contains_key(&v) {
+                    continue;
+                }
+                let (i, j, k) = (v % n[0], (v / n[0]) % n[1], v / (n[0] * n[1]));
+                // The eight cubes around the point.
+                for c in 0..8usize {
+                    let (ci, cj, ck) = (
+                        i as isize - (c & 1) as isize,
+                        j as isize - ((c >> 1) & 1) as isize,
+                        k as isize - ((c >> 2) & 1) as isize,
+                    );
+                    if ci < 0 || cj < 0 || ck < 0 {
+                        continue;
+                    }
+                    let (ci, cj, ck) = (ci as usize, cj as usize, ck as usize);
+                    if ci + 1 >= n[0] || cj + 1 >= n[1] || ck + 1 >= n[2] {
+                        continue;
+                    }
+                    let corner =
+                        |c: usize| id(ci + (c & 1), cj + ((c >> 1) & 1), ck + ((c >> 2) & 1));
+                    for (t, sign) in KUHN.iter().zip(kuhn_sign) {
+                        let tet = t.map(corner);
+                        if !tet.contains(&(v as u32)) {
+                            continue;
+                        }
+                        let vol = sign * signed_volume(&pos, tet);
+                        if vol < KEEP * full {
+                            let worst = tet
+                                .iter()
+                                .filter_map(|&u| is_snapped.get(&(u as usize)).copied())
+                                .max_by(|&a, &b| snapped[a].3.total_cmp(&snapped[b].3));
+                            if let Some(s) = worst {
+                                undo.push(s);
+                            }
+                        }
+                    }
+                }
+            }
+            if undo.is_empty() {
+                break;
+            }
+            for s in undo {
+                let (v, start, value, _) = snapped[s];
+                if is_snapped.remove(&v).is_some() {
+                    pos[v] = start;
+                    f[v] = value;
+                }
             }
         }
         let inside = |v: u32| f[v as usize] <= 0.0;
@@ -236,6 +402,52 @@ impl TetMesh {
             .sum()
     }
 
+    /// The shape of the tetrahedra: how far each is from regular. Thin or flat elements
+    /// (slivers) make a finite-element solution stiff and inaccurate.
+    pub fn quality(&self) -> Quality {
+        let mut ratio: Vec<f64> = Vec::with_capacity(self.tets.len());
+        let (mut min_angle, mut max_angle) = (180.0f64, 0.0f64);
+        let (mut below_10, mut above_165) = (0usize, 0usize);
+        let mut worst = (f64::INFINITY, [0.0f32; 3]);
+        for t in &self.tets {
+            let p = t.map(|i| {
+                let v = self.nodes[i as usize];
+                [v[0] as f64, v[1] as f64, v[2] as f64]
+            });
+            let (r, lo, hi) = shape(p);
+            ratio.push(r);
+            if r < worst.0 {
+                worst = (
+                    r,
+                    std::array::from_fn(|a| (0..4).map(|k| p[k][a]).sum::<f64>() as f32 / 4.0),
+                );
+            }
+            min_angle = min_angle.min(lo);
+            max_angle = max_angle.max(hi);
+            below_10 += (lo < 10.0) as usize;
+            above_165 += (hi > 165.0) as usize;
+        }
+        ratio.sort_by(|a, b| a.total_cmp(b));
+        let at = |q: f64| {
+            ratio
+                .get(((ratio.len() as f64 - 1.0) * q).round() as usize)
+                .copied()
+                .unwrap_or(0.0)
+        };
+        Quality {
+            tets: ratio.len(),
+            min_ratio: at(0.0),
+            ratio_1pct: at(0.01),
+            median_ratio: at(0.5),
+            below_0_1: ratio.iter().take_while(|&&r| r < 0.1).count(),
+            min_dihedral: min_angle,
+            max_dihedral: max_angle,
+            dihedral_below_10: below_10,
+            dihedral_above_165: above_165,
+            worst_at: worst.1,
+        }
+    }
+
     /// Write the mesh as an Abaqus/CalculiX input file of 10-node tetrahedra (C3D10, with
     /// straight edges), in mm: `*NODE`, `*ELEMENT, TYPE=C3D10, ELSET=EALL`. The caller
     /// appends materials, sets and steps.
@@ -289,6 +501,102 @@ impl TetMesh {
         w.flush()?;
         Ok(elems.len())
     }
+}
+
+/// The shape of a mesh's tetrahedra (see [`TetMesh::quality`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Quality {
+    pub tets: usize,
+    /// Radius ratio, 3 × inradius / circumradius: 1 for a regular tetrahedron, 0 for a
+    /// flat one. A Kuhn tetrahedron (a cube's sixth) has 0.72.
+    pub min_ratio: f64,
+    /// The radius ratio that 1% of the tetrahedra fall below.
+    pub ratio_1pct: f64,
+    pub median_ratio: f64,
+    /// Tetrahedra with a radius ratio below 0.1 (slivers, needles, caps).
+    pub below_0_1: usize,
+    /// Smallest and largest dihedral angles, degrees (a regular tetrahedron's are 70.5).
+    pub min_dihedral: f64,
+    pub max_dihedral: f64,
+    /// Tetrahedra with a dihedral angle under 10° or over 165°.
+    pub dihedral_below_10: usize,
+    pub dihedral_above_165: usize,
+    /// Where the tetrahedron with the lowest radius ratio is (its centroid), mm.
+    pub worst_at: [f32; 3],
+}
+
+impl std::fmt::Display for Quality {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(
+            f,
+            "radius ratio min {:.3}, 1% {:.3}, median {:.3}, {} below 0.1; \
+             dihedral angles {:.1}° to {:.1}°, {} under 10°, {} over 165° (of {} tetrahedra); \
+             worst near [{:.2}, {:.2}, {:.2}]",
+            self.min_ratio,
+            self.ratio_1pct,
+            self.median_ratio,
+            self.below_0_1,
+            self.min_dihedral,
+            self.max_dihedral,
+            self.dihedral_below_10,
+            self.dihedral_above_165,
+            self.tets,
+            self.worst_at[0],
+            self.worst_at[1],
+            self.worst_at[2]
+        )
+    }
+}
+
+/// A tetrahedron's radius ratio and its smallest and largest dihedral angles (degrees).
+fn shape(p: [[f64; 3]; 4]) -> (f64, f64, f64) {
+    let sub = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let cross = |a: [f64; 3], b: [f64; 3]| {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    };
+    let (a, b, c) = (sub(p[1], p[0]), sub(p[2], p[0]), sub(p[3], p[0]));
+    let det = dot(a, cross(b, c)); // 6 × volume
+    if det.abs() < 1e-300 {
+        return (0.0, 0.0, 180.0);
+    }
+    // Circumcentre, relative to p[0].
+    let (bc, ca, ab) = (cross(b, c), cross(c, a), cross(a, b));
+    let o: [f64; 3] = std::array::from_fn(|i| {
+        (dot(a, a) * bc[i] + dot(b, b) * ca[i] + dot(c, c) * ab[i]) / (2.0 * det)
+    });
+    let circum = dot(o, o).sqrt();
+    // The face opposite vertex k, with its outward normal (scaled by twice its area).
+    let faces = [[1, 2, 3], [0, 3, 2], [0, 1, 3], [0, 2, 1]];
+    let mut normals = [[0.0; 3]; 4];
+    let mut area = 0.0;
+    for (k, f) in faces.iter().enumerate() {
+        let n = cross(sub(p[f[1]], p[f[0]]), sub(p[f[2]], p[f[0]]));
+        // Point away from the opposite vertex.
+        let s = if dot(n, sub(p[k], p[f[0]])) > 0.0 {
+            -1.0
+        } else {
+            1.0
+        };
+        let len = dot(n, n).sqrt();
+        area += len / 2.0;
+        normals[k] = n.map(|v| s * v / len.max(1e-300));
+    }
+    let inradius = 3.0 * (det.abs() / 6.0) / area;
+    // The dihedral angle along the edge joining two vertices lies between the faces
+    // opposite the other two.
+    let (mut lo, mut hi) = (180.0f64, 0.0f64);
+    for (k, l) in [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)] {
+        let cos = dot(normals[k], normals[l]).clamp(-1.0, 1.0);
+        let angle = 180.0 - cos.acos().to_degrees();
+        lo = lo.min(angle);
+        hi = hi.max(angle);
+    }
+    (3.0 * inradius / circum, lo, hi)
 }
 
 /// Split a prism (bottom triangle `b`, top triangle `t`, b[i] joined to t[i]) into three
@@ -447,6 +755,74 @@ mod tests {
         let m = TetMesh::build(&d, 0.4).unwrap();
         let exact = 4.0 / 3.0 * std::f64::consts::PI * 125.0;
         assert!((m.volume() - exact).abs() / exact < 0.01, "{}", m.volume());
+    }
+
+    #[test]
+    fn quality_of_known_shapes() {
+        let regular = [
+            [1.0, 1.0, 1.0],
+            [1.0, -1.0, -1.0],
+            [-1.0, 1.0, -1.0],
+            [-1.0, -1.0, 1.0],
+        ];
+        let (ratio, lo, hi) = shape(regular);
+        assert!((ratio - 1.0).abs() < 1e-9, "{ratio}");
+        assert!(
+            (lo - 70.53).abs() < 0.01 && (hi - 70.53).abs() < 0.01,
+            "{lo} {hi}"
+        );
+        let kuhn = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [1.0, 1.0, 1.0],
+        ];
+        let (ratio, lo, hi) = shape(kuhn);
+        assert!((ratio - 0.7174).abs() < 1e-3, "{ratio}");
+        assert!(
+            (lo - 45.0).abs() < 1e-6 && (hi - 90.0).abs() < 1e-6,
+            "{lo} {hi}"
+        );
+        // A sliver: four nearly coplanar points around a square.
+        let sliver = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.01],
+            [0.0, 1.0, 0.0],
+        ];
+        let (ratio, _, hi) = shape(sliver);
+        assert!(ratio < 0.05 && hi > 175.0, "{ratio} {hi}");
+        // A box meshed on the grid is all Kuhn tetrahedra and their pieces.
+        let d = Design::build("cuboid([0, 0, 0], [4, 3, 2])").unwrap();
+        let q = TetMesh::build(&d, 0.5).unwrap().quality();
+        assert!(q.min_ratio > 0.5, "{q}");
+    }
+
+    #[test]
+    fn a_gyroid_meshes_without_slivers() {
+        // Snapping keeps cut tetrahedra from being slivers where the surface is smooth.
+        // Where the box's faces cut the sheets (a sharp edge, chamfered across a cell) a
+        // few remain.
+        let d =
+            Design::build("intersection(cuboid([0, 0, 0], [20, 20, 20]), gyroid(10, 1))").unwrap();
+        let m = TetMesh::build(&d, 0.5).unwrap();
+        let q = m.quality();
+        eprintln!("{q}");
+        assert!(q.dihedral_below_10 * 50 < q.tets, "{q}");
+        assert!(q.max_dihedral < 170.0, "{q}");
+        let (mut inner, mut thin) = (0, 0);
+        for t in &m.tets {
+            let p = t.map(|i| m.nodes[i as usize].map(|c| c as f64));
+            let c: [f64; 3] = std::array::from_fn(|a| (0..4).map(|k| p[k][a]).sum::<f64>() / 4.0);
+            if c.iter().all(|&x| x > 1.0 && x < 19.0) {
+                inner += 1;
+                thin += (shape(p).1 < 10.0) as usize;
+            }
+        }
+        assert!(
+            thin * 2000 < inner,
+            "{thin} of {inner} away from the box's faces"
+        );
     }
 
     #[test]

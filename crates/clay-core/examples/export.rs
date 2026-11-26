@@ -63,6 +63,7 @@ fn main() {
             mesh.volume(),
             t.elapsed()
         );
+        eprintln!("quality: {}", mesh.quality());
         return;
     }
     let format = if out.to_lowercase().ends_with(".3mf") {

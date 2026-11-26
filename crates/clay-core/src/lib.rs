@@ -24,4 +24,4 @@ pub use measure::{
     default_resolution, measure, mesh,
 };
 pub use render::{Rendered, Section, VIEW_NAMES, View, render};
-pub use tetmesh::TetMesh;
+pub use tetmesh::{Quality, TetMesh};
