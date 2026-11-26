@@ -43,7 +43,7 @@ The experiments run with Puzzle's environment where they need Puzzle or OCP:
 Puzzle's lock file as it is).
 
 Use `--release`: meshing and measuring are slow unoptimised, even with the dev-profile
-overrides in `Cargo.toml`. CI (`.github/workflows/ci.yml`) runs `cargo fmt --check`,
+overrides in `Cargo.toml`. CI (`.github/workflows/ci.yml`) runs, in two jobs, `cargo fmt --check`,
 `cargo clippy --release --workspace --all-targets -- -D warnings` and the tests; run the
 same before pushing.
 

@@ -13,7 +13,8 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  test:
+  # Format, lint and the fast tests (everything but the design tasks).
+  check:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -26,7 +27,18 @@ jobs:
         run: cargo fmt --all --check
       - name: Clippy
         run: cargo clippy --release --workspace --all-targets -- -D warnings
-      # Release: meshing and measuring are too slow unoptimised. The task tests check every
-      # reference solution, right/ and wrong/ design, and that the guide gives no task away.
-      - name: Test
-        run: cargo test --release --workspace
+      - name: Unit and server tests
+        run: cargo test --release --workspace --exclude clay-tasks
+
+  # The design tasks: every reference solution, right/ and wrong/ design, and that the
+  # guide gives no task away. Release, since meshing and measuring are too slow
+  # unoptimised; on a CI runner they take most of an hour.
+  tasks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Task tests
+        run: cargo test --release -p clay-tasks
