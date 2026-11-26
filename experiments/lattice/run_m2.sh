@@ -14,12 +14,12 @@
 #             (a 0.4 mm beam needs about 30 GB; 0.25 mm about 120 GB)
 set -uo pipefail
 cd "$(dirname "$0")"
-out=results/m2b
+out="${OUT:-results/m2b}"  # another machine: OUT=results/m2b-<name>, merged later
 mkdir -p "$out"
 work="${WORK:-/tmp/clay-m2}"
 fail() { echo "FAILED: $*" >&2; }
 cells() { python3 periodic.py --out "$out/periodic.jsonl" --work "$work/cells" "$@" || fail periodic "$@"; }
-slabs() { python3 slab.py --bulk "$out/periodic.jsonl" --out "$out/slab.jsonl" --work "$work/slabs" "$@" || fail slab "$@"; }
+slabs() { python3 slab.py --bulk "${BULK:-$out/periodic.jsonl}" --out "$out/slab.jsonl" --work "$work/slabs" "$@" || fail slab "$@"; }
 beam() { python3 study.py --beam --out "$out/beams.jsonl" --work "$work/beams" "$@" || fail beam "$@"; }
 
 for stage in "$@"; do
