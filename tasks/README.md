@@ -18,6 +18,7 @@ decide pass or fail from the script the agent ends with.
 | [`manifold`](manifold.toml) | requirements, not geometry: the agent routes channels from one inlet to two outlets, judged by an open path with 2.5 mm of clearance |
 | [`heat_sink`](heat_sink.toml) | requirements, not geometry: any fins, pins or lattice reaching a surface area under a volume cap, a height limit and 1.5 mm gaps |
 | [`manifold_printable`](manifold_printable.toml) | competing requirements: the manifold, printed without supports, so the usual round drilled bores fail (their roofs overhang) |
+| [`drained_block`](drained_block.toml) | competing requirements: a lattice-filled block whose powder must drain, so the drains must not be lined by the skin (unlike the bolt hole) and must reach both of the gyroid's labyrinths |
 
 ## Running a task with an agent
 

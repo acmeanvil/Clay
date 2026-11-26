@@ -3,9 +3,10 @@
 **AI-assisted CAD that combines implicit (field-based) and explicit (B-rep) design, with
 simulation in the loop.**
 
-> **Status: milestone 1 in progress.** The geometry MCP server and the test design tasks
-> work (implicit geometry only, no Open CASCADE yet). In the third live run an agent passed
-> all eight tasks, three times each ([live runs](docs/runs/README.md)). Most of this README describes
+> **Status: milestone 1 done** ([v0.1.0](docs/milestone-1.md)); milestone 2 (Clay to
+> Puzzle) in progress. The geometry MCP server and the test design tasks work (implicit
+> geometry only, no Open CASCADE yet), and agents pass them ([live runs](docs/runs/README.md)).
+> Most of this README describes
 > what Clay is intended to be, and may change as the prototypes progress.
 
 ## What Clay is meant to be
