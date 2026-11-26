@@ -50,6 +50,24 @@ def solver_env() -> dict:
     return dict(os.environ, OMP_NUM_THREADS=t, MKL_NUM_THREADS=t, CCX_NPROC_EQUATION_SOLVER=t)
 
 
+def measured(cmd: list[str], cwd: Path, env: dict, log: Path) -> dict:
+    """Run a solver, its output to `log`: the exit code, the wall time and the peak memory
+    (the largest resident set of the process and everything it waited for, in GB)."""
+    t = time.time()
+    with open(log, "w") as out:
+        p = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=out, stderr=subprocess.STDOUT)
+        _, status, usage = os.wait4(p.pid, 0)
+    p.returncode = os.waitstatus_to_exitcode(status)
+    # ru_maxrss is in kB on Linux, in bytes on macOS.
+    peak = usage.ru_maxrss * (1 if sys.platform == "darwin" else 1024)
+    return {"code": p.returncode, "seconds": round(time.time() - t, 1),
+            "peak_GB": round(peak / 2**30, 2)}  # fmt: skip
+
+
+def tail(log: Path, n: int = 3000) -> str:
+    return log.read_text(errors="replace")[-n:] if log.exists() else ""
+
+
 def nodes_of(inp: Path) -> dict[int, tuple[float, float, float]]:
     out: dict[int, tuple[float, float, float]] = {}
     reading = False
@@ -116,14 +134,12 @@ def press(
         + "*NODE PRINT, NSET=NTOP, TOTALS=ONLY\nRF\n*END STEP\n"
     )
     (work / "press.inp").write_text(deck)
-    t = time.time()
-    env = solver_env()
-    run = subprocess.run([CCX, "-i", "press"], cwd=work, env=env, capture_output=True, text=True)
-    seconds = time.time() - t
+    log = work / "press.log"
+    run = measured([CCX, "-i", "press"], work, solver_env(), log)
     dat = (work / "press.dat").read_text() if (work / "press.dat").exists() else ""
     m = re.search(r"total force.*?\n\s*\n?\s*([-\dE.+]+)\s+([-\dE.+]+)\s+([-\dE.+]+)", dat, re.S)
-    if run.returncode != 0 or not m:
-        raise SystemExit(f"CalculiX failed:\n{run.stdout[-2000:]}\n{run.stderr[-2000:]}")
+    if run["code"] != 0 or not m:
+        raise SystemExit(f"CalculiX failed:\n{tail(log)}")
     force = [float(m.group(i)) for i in (1, 2, 3)]
     return {
         "mesh": str(mesh),
@@ -134,7 +150,8 @@ def press(
         "force_N": force,
         "stiffness_N_per_mm": -force[dof - 1] / push,
         "solver": solver,
-        "solve_s": round(seconds, 1),
+        "solve_s": run["seconds"],
+        "peak_GB": run["peak_GB"],
     }
 
 

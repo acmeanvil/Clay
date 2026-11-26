@@ -25,6 +25,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 CLAY = HERE.parents[1]
 sys.path.insert(0, str(HERE))
+import aster  # noqa: E402
 import ccx  # noqa: E402
 
 ES, NU = 68900.0, 0.33  # aluminium 6061-T6, MPa
@@ -61,6 +62,13 @@ def export(script: Path, inp: Path, mesh: float, window: list[float] | None = No
     extra = [",".join(f"{v:g}" for v in window)] if window else []
     if periodic:
         extra.append(periodic)
+    # The same mesh again (another solver on it): reuse it.
+    args = [script.read_text(), str(mesh), *extra]
+    done = inp.with_suffix(".meshed.json")
+    if inp.exists() and done.exists():
+        last = json.loads(done.read_text())
+        if last["args"] == args:
+            return {"tetrahedra": last["tetrahedra"], "volume": last["volume"]}
     r = subprocess.run(
         ["cargo", "run", "--release", "-q", "-p", "clay-core", "--example", "export", "--",
          str(script), str(inp), str(mesh), *extra],
@@ -72,6 +80,7 @@ def export(script: Path, inp: Path, mesh: float, window: list[float] | None = No
     words = r.stderr.split()
     tets = int(words[words.index("tetrahedra,") - 1])
     volume = float(words[words.index("mm³,") - 1])
+    done.write_text(json.dumps({"args": args, "tetrahedra": tets, "volume": volume}))
     return {"tetrahedra": tets, "volume": volume}
 
 
@@ -111,10 +120,11 @@ def lattice_everywhere(wall: float) -> str:
 
 
 def beam(wall: float, mesh: float, work: Path, along: int = 6, across: int = 2,
-         shift: float = 0.0, lattice: str | None = None) -> dict:  # fmt: skip
+         shift: float = 0.0, lattice: str | None = None, solver: str = "ccx") -> dict:  # fmt: skip
     """The real lattice cantilever: `along` x `across` x `across` cells between end plates,
     along X; root face held, tip face pushed in -Z. Compare with homogenised.py. `shift`
-    moves the beam's sides through the lattice in Y and Z (mm): where its faces cut it."""
+    moves the beam's sides through the lattice in Y and Z (mm): where its faces cut it.
+    `solver` is "ccx" (CalculiX) or "aster:<method>" (Code_Aster, `aster.METHODS`)."""
     length, side = along * CELL, across * CELL
     total = length + 2 * PLATE
     s0, s1 = shift, shift + side
@@ -127,7 +137,14 @@ union(cuboid([0, {s0}, {s0}], [{PLATE}, {s1}, {s1}]), {lattice}, cuboid([{PLATE 
     rhai = work / f"{name}.rhai"
     rhai.write_text(script)
     meshed = export(rhai, work / f"{name}.inp", mesh, window=[0, s0, s0, total, s1, s1])
-    pressed = ccx.press(work / f"{name}.inp", ES, NU, faces="x", along="z", workdir=work / name)
+    if solver == "ccx":
+        pressed = ccx.press(work / f"{name}.inp", ES, NU, faces="x", along="z", workdir=work / name)
+    elif solver.startswith("aster:"):
+        method = solver.split(":", 1)[1]
+        pressed = aster.press(work / f"{name}.inp", ES, NU, faces="x", along="z", method=method,
+                              workdir=work / f"{name}-aster-{method}")  # fmt: skip
+    else:
+        raise SystemExit(f"unknown solver {solver}: ccx or aster:<method>")
     return {
         "case": "beam",
         "along": along,
@@ -139,7 +156,9 @@ union(cuboid([0, {s0}, {s0}], [{PLATE}, {s1}, {s1}]), {lattice}, cuboid([{PLATE 
         "volume": meshed["volume"],
         "k_N_per_mm": pressed["stiffness_N_per_mm"],
         "solver": pressed["solver"],
+        "threads": int(ccx.THREADS),
         "solve_s": pressed["solve_s"],
+        "peak_GB": pressed["peak_GB"],
     }
 
 
@@ -186,6 +205,7 @@ def main() -> None:
     ap.add_argument(
         "--shift", type=float, default=0.0, help="with --beam: where its sides cut the lattice"
     )
+    ap.add_argument("--solver", default="ccx", help="with --beam: ccx, or aster:<method> (aster.py)")
     ap.add_argument("--shear", action="store_true", help="shear the cubes instead")
     ap.add_argument("--solid", type=float, nargs="*", help="with --shear: solid blocks of these E*")
     a = ap.parse_args()
@@ -208,7 +228,7 @@ def main() -> None:
     if a.beam:
         for wall in a.walls:
             for mesh in a.mesh:
-                emit(beam(wall, mesh, a.work, a.along, a.across, a.shift))
+                emit(beam(wall, mesh, a.work, a.along, a.across, a.shift, solver=a.solver))
         return
     for cells in a.cells:
         for wall in a.walls:

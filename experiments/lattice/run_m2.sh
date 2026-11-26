@@ -12,6 +12,8 @@
 #   beams     real-lattice cantilevers (route A) for the comparison
 #   converge  the same at finer meshes: cells and slabs at 0.4 and 0.25 mm, beams at 0.4
 #             (a 0.4 mm beam needs about 30 GB)
+#   aster     Code_Aster checked against CalculiX: a bar, then the 3-cell beam with each of
+#             its linear solvers (time and peak memory: which can take the fine beam)
 #   fine      the 3-cell 1.5 mm beam at 0.25 mm, on its own (roughly 80-100 GB)
 set -uo pipefail
 cd "$(dirname "$0")"
@@ -22,6 +24,16 @@ fail() { echo "FAILED: $*" >&2; }
 cells() { python3 periodic.py --out "$out/periodic.jsonl" --work "$work/cells" "$@" || fail periodic "$@"; }
 slabs() { python3 slab.py --bulk "${BULK:-$out/periodic.jsonl}" --out "$out/slab.jsonl" --work "$work/slabs" "$@" || fail slab "$@"; }
 beam() { python3 study.py --beam --out "$out/beams.jsonl" --work "$work/beams" "$@" || fail beam "$@"; }
+# Code_Aster against CalculiX on a solid bar, the same mesh (results to aster_bar.jsonl).
+bar() {
+    mkdir -p "$work/aster"
+    echo 'cuboid([0, 0, 0], [40, 10, 10])' > "$work/aster/bar.rhai"
+    (cd ../.. && cargo run --release -q -p clay-core --example export -- \
+        "$work/aster/bar.rhai" "$work/aster/bar.inp" 1.0 0,0,0,40,10,10 2>/dev/null) &&
+    python3 aster.py "$work/aster/bar.inp" --compare "$@" --work "$work/aster/bar-$*" \
+        >> "$out/aster_bar.jsonl" && tail -c 200 "$out/aster_bar.jsonl" | grep -o '"aster_over_ccx.*' ||
+    fail aster bar "$@"
+}
 
 for stage in "$@"; do
     echo "== $stage ($(date +%H:%M))"
@@ -47,11 +59,26 @@ for stage in "$@"; do
         slabs --walls 1.0 1.5 2.0 --cells 2 --mesh 0.25
         beam --walls 1.0 1.5 2.0 --mesh 0.4
         ;;
+    aster)
+        # Code_Aster: a solid bar against CalculiX (they should agree to about 6 digits;
+        # 2618.889 N/mm on the Mac), then the 3-cell beam with CalculiX and each of
+        # Code_Aster's linear solvers, for k, time and peak memory. petsc needs a parallel
+        # build and may fail; the rest should agree with CalculiX to about 1e-6.
+        bar --method mumps
+        bar --method gcpc-sp
+        beam --walls 1.5 --mesh 0.5 --along 3
+        beam --walls 1.5 --mesh 0.5 --along 3 --solver aster:mumps
+        beam --walls 1.5 --mesh 0.5 --along 3 --solver aster:mumps-ooc
+        beam --walls 1.5 --mesh 0.5 --along 3 --solver aster:gcpc-sp
+        beam --walls 1.5 --mesh 0.5 --along 3 --solver aster:gcpc-inc
+        beam --walls 1.5 --mesh 0.5 --along 3 --solver aster:petsc
+        ;;
     fine)
         # The 3-cell beam at 0.25 mm (the Mac ran it at 0.5 and 0.4), alone: roughly
         # 80-100 GB, so raise WSL's memory in .wslconfig and run nothing else beside it.
-        # (The 6-cell beam at 0.25 mm would need 150 GB or more.)
-        beam --walls 1.5 --mesh 0.25 --along 3
+        # (The 6-cell beam at 0.25 mm would need 150 GB or more.) FINE_SOLVER=aster:gcpc-sp
+        # (say) solves it with Code_Aster instead, once the aster stage shows which fits.
+        beam --walls 1.5 --mesh 0.25 --along 3 --solver "${FINE_SOLVER:-ccx}"
         ;;
     *) fail "unknown stage $stage" ;;
     esac

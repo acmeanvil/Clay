@@ -54,7 +54,7 @@ def slab(wall: float, cells: int, mesh: float, work: Path, phase: float = 0.0) -
     return {"wall_mm": wall, "cells": cells, "h_mm": h, "phase_mm": phase, "mesh_mm": mesh,
             "tetrahedra": meshed["tetrahedra"], "volume": meshed["volume"],
             "N_xx": C[0][0] * h, "N_yy": C[1][1] * h, "N_xy": C[5][5] * h,
-            "C": C, "solve_s": r["solve_s"]}  # fmt: skip
+            "C": C, "solve_s": r["solve_s"], "peak_GB": r["peak_GB"]}  # fmt: skip
 
 
 def inset(s: dict, bulk: dict) -> dict:

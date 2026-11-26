@@ -18,9 +18,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
-import subprocess
 import sys
-import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -172,14 +170,12 @@ def stiffness(
     (work / "mesh.inp").write_text(inp.read_text())
     text, tied = deck(inp, Ls, periodic, E, nu)
     (work / "cell.inp").write_text(text)
-    env = ccx.solver_env()
-    t = time.time()
-    run = subprocess.run([ccx.CCX, "-i", "cell"], cwd=work, env=env, capture_output=True, text=True)
-    seconds = time.time() - t
+    log = work / "cell.log"
+    run = ccx.measured([ccx.CCX, "-i", "cell"], work, ccx.solver_env(), log)
     dat = (work / "cell.dat").read_text() if (work / "cell.dat").exists() else ""
     U = energies(dat)
-    if run.returncode != 0 or len(U) != len(CASES):
-        raise SystemExit(f"CalculiX failed:\n{run.stdout[-3000:]}")
+    if run["code"] != 0 or len(U) != len(CASES):
+        raise SystemExit(f"CalculiX failed:\n{ccx.tail(log)}")
     # U = V/2 ε:C:ε; a single strain gives a diagonal term, a pair the term between.
     V = Ls[0] * Ls[1] * Ls[2]
     w = [2 * u / (V * EPS**2) for u in U]
@@ -188,7 +184,7 @@ def stiffness(
         C[k][k] = w[k]
     for k, (a, b) in enumerate([(0, 1), (1, 2), (0, 2)]):
         C[a][b] = C[b][a] = (w[6 + k] - w[a] - w[b]) / 2
-    return {"C": C, "tied_nodes": tied, "solve_s": round(seconds, 1)}
+    return {"C": C, "tied_nodes": tied, "solve_s": run["seconds"], "peak_GB": run["peak_GB"]}
 
 
 def cubic(C: list[list[float]]) -> dict:
@@ -229,7 +225,7 @@ def main() -> None:
                 "wall_mm": wall, "mesh_mm": mesh, "cell_mm": a.cell,
                 "rho": meshed["volume"] / a.cell**3, "tetrahedra": meshed["tetrahedra"],
                 "E_over_Es": k["E"] / study.ES, **k, "C": r["C"],
-                "tied_nodes": r["tied_nodes"], "solve_s": r["solve_s"],
+                "tied_nodes": r["tied_nodes"], "solve_s": r["solve_s"], "peak_GB": r["peak_GB"],
             }  # fmt: skip
             line = json.dumps(out)
             print(line, flush=True)
