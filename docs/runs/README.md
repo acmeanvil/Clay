@@ -12,5 +12,6 @@ separate commits, which the note names.
 | [Third run](2026-11-25-third-run.md) | Claude Code (headless), Opus 5.5, three attempts | 24 of 24 passed (8 tasks) |
 | [Fourth run](2026-11-25-fourth-run.md) | Claude Code (headless), Sonnet 5.5 and Haiku 5.5 | 8 of 8 each |
 | [Fifth run](2026-11-25-fifth-run.md) | Claude Code (headless), Opus, Sonnet and Haiku 5.5, two attempts | 12 of 12 (the two requirement briefs) |
+| [Sixth run](2026-11-25-sixth-run.md) | Claude Code (headless), Opus, Sonnet and Haiku 5.5, two attempts | 10 of 12: Sonnet failed `manifold_printable` twice |
 
 How to do a run: the `clay-live-run` skill (`.claude/skills/clay-live-run/SKILL.md`).

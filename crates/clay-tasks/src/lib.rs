@@ -109,7 +109,8 @@ pub enum Check {
     },
     /// An open path through empty space from `from` to `to`, staying inside the box from
     /// `lower` to `upper` and at least `clearance` from material all the way (so a channel
-    /// is about `2 × clearance` across or more). Sampled on a grid of `step` mm (default
+    /// is more than `2 × clearance` across; one exactly that wide is on the edge, so set
+    /// the clearance below half the narrowest channel a wrong design should fail with). Sampled on a grid of `step` mm (default
     /// 0.5). Clearance is judged from the samples, not the field's value, so a field that
     /// isn't a true distance can't fool it.
     Connected {
@@ -645,7 +646,10 @@ pub fn connected(
             }
         }
     }
-    let empty: Vec<bool> = d.eval(&pts).iter().map(|f| *f > 0.0).collect();
+    // Zero counts as empty: where two cutters meet face to face (a port from x = -1 to 0
+    // and a channel from 0 on), the field is exactly 0 on the plane between them, and
+    // counting that as material walled the channel off (sixth live run, Haiku).
+    let empty: Vec<bool> = d.eval(&pts).iter().map(|f| *f >= 0.0).collect();
     // Offsets within the clearance ball, in grid steps.
     let r = (clearance / step).ceil() as i64;
     let mut ball = Vec::new();

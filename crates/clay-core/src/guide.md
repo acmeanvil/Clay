@@ -111,6 +111,9 @@ infill(difference(disc, cut), schwarz_p(10, 1.2), 1.5)
   missed.
 - Measuring takes longer the more surface a part has: a part of a few hundred struts takes
   10 to 20 s. Measure coarser while you iterate, and at the full resolution at the end.
+- Compare every number `measure` reports with what was asked, named features' sizes
+  included, and treat a wall or gap near zero as a real sliver until a section render
+  shows otherwise.
 - Lattice walls and volumes come out only approximately as asked; when a requirement is
   tight (a volume range, a minimum wall), measure and adjust the cell size, the lattice
   wall and the skin until it's met.

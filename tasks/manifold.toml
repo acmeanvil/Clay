@@ -54,7 +54,7 @@ from = [0, 20, 15]
 to = [15, 10, 30]
 lower = [0, 0, 0]
 upper = [60, 40, 30]
-clearance = 2.0
+clearance = 2.5
 
 [[checks]]
 kind = "connected"
@@ -63,7 +63,7 @@ from = [0, 20, 15]
 to = [45, 30, 30]
 lower = [0, 0, 0]
 upper = [60, 40, 30]
-clearance = 2.0
+clearance = 2.5
 
 [[checks]]
 kind = "volume"
