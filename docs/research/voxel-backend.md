@@ -85,8 +85,13 @@ Findings:
   (59 against 62 s at 864 struts).
 - **So the first threshold is about how long the tools take, not about whether they work.**
   A few thousand struts are usable but slow for an agent loop, and the next step there is
-  making `measure` faster, for example by sampling fewer wall rays on large surfaces,
-  before reaching for voxels. Voxels become necessary at tens of thousands of struts, or
+  making `measure` faster before reaching for voxels.
+- **Update (2026-11-25):** profiling showed the wall rays take under a second; meshing is
+  the cost. Fidget splits the octree into coarse tasks that left most cores idle, and a
+  64-thread pool for meshing halved the time (the 288-strut `beam_panel` check went from
+  46 to 24 s). Named features had been meshed far finer than needed (a plate's holes took
+  13 s; now 0.5 s). The next step, if needed, is meshing less finely where only volume is
+  wanted. Voxels become necessary at tens of thousands of struts, or
   for the other two triggers (mesh input, Puzzle's fields).
 
 ## Why not now

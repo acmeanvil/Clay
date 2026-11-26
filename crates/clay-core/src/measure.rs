@@ -27,7 +27,7 @@ pub fn mesh(tree: &Tree, bounds: &Aabb, resolution: f32) -> Result<(Mesh, f32), 
     let settings = Settings {
         depth,
         world_to_model,
-        threads: Some(&ThreadPool::Global),
+        threads: Some(mesh_pool()),
         ..Default::default()
     };
     let shape = JitShape::from(tree.clone());
@@ -149,6 +149,25 @@ fn repair_stray_vertices(shape: &JitShape, mesh: &mut Mesh, cell: f32) {
     }
 }
 
+/// The thread pool for meshing. Fidget splits an octree into about ten tasks per thread
+/// of its pool, from the top down; with a pool the size of the machine those tasks are
+/// coarse, and a part in the middle of the octree's cube lands in a few of them, so most
+/// cores sat idle. More threads than cores makes the tasks finer, and rayon spreads them.
+/// Threads in [`mesh_pool`]: 64 made a gyroid cube and a 288-strut panel mesh 1.7–2 times
+/// as fast as one thread per core on 8 cores; 256 gained nothing more.
+const MESH_THREADS: usize = 64;
+
+fn mesh_pool() -> &'static ThreadPool {
+    static POOL: std::sync::OnceLock<ThreadPool> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(MESH_THREADS)
+            .build()
+            .map(ThreadPool::Custom)
+            .unwrap_or(ThreadPool::Global)
+    })
+}
+
 /// Octree depth (4 to 10) with enough cells of `resolution` to span a cube of half-side
 /// `half`.
 fn mesh_depth(half: f32, resolution: f32) -> u8 {
@@ -248,7 +267,10 @@ pub fn measure(
     );
     let mut features = Vec::new();
     for f in &design.features {
-        let res = resolution.min(default_resolution(&f.bounds));
+        // A feature's bounds come from mesh vertices, which lie on the surface, so a
+        // hundredth of its size is plenty: a 3.4 mm hole comes out within 0.001 mm. (At
+        // 1/250, as for parts, the holes of one plate took 13 s to mesh.)
+        let res = resolution.min(f.bounds.extent() / FEATURE_CELLS);
         let (m, _) = mesh(&f.tree, &f.bounds, res)?;
         let (bounds, volume, _) = mesh_stats(&m)
             .ok_or_else(|| format!("feature \"{}\" is thinner than the resolution", f.name))?;
@@ -268,6 +290,9 @@ pub fn measure(
         features,
     })
 }
+
+/// Mesh cells across a named feature's largest size.
+const FEATURE_CELLS: f32 = 100.0;
 
 /// At most this many surface samples for wall thickness.
 const WALL_SAMPLES: usize = 40_000;
