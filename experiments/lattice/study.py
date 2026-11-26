@@ -53,10 +53,17 @@ def core_only_volume(cells: int, wall: float, mesh: float, work: Path) -> float:
     return out["volume"]
 
 
-def export(script: Path, inp: Path, mesh: float) -> dict:
+def export(script: Path, inp: Path, mesh: float, window: list[float] | None = None,
+           periodic: str = "") -> dict:  # fmt: skip
+    """Clay's tet mesh of a script; with `window` ([x0, y0, z0, x1, y1, z1]) only that box,
+    cut flat (TetMesh::build_window); with `periodic` ("xyz", "xy"), the window is one
+    period of a lattice along those axes, meshed to match across them (build_periodic)."""
+    extra = [",".join(f"{v:g}" for v in window)] if window else []
+    if periodic:
+        extra.append(periodic)
     r = subprocess.run(
         ["cargo", "run", "--release", "-q", "-p", "clay-core", "--example", "export", "--",
-         str(script), str(inp), str(mesh)],
+         str(script), str(inp), str(mesh), *extra],
         cwd=CLAY, capture_output=True, text=True,
     )  # fmt: skip
     if r.returncode != 0:
@@ -96,34 +103,49 @@ def run(cells: int, wall: float, mesh: float, work: Path) -> dict:
     }
 
 
-def beam(wall: float, mesh: float, work: Path, along: int = 6, across: int = 2) -> dict:
+def lattice_everywhere(wall: float) -> str:
+    """The gyroid filling all space near the origin: meshed through a window, whose faces cut
+    it flat (TetMesh::build_window), not intersected with a box, whose faces the mesher
+    would chamfer where they cut the sheets (losing about 1% of the material at 0.5 mm)."""
+    return f"intersection(cuboid([-10, -10, -10], [80, 40, 40]), gyroid({CELL}, {wall}))"
+
+
+def beam(wall: float, mesh: float, work: Path, along: int = 6, across: int = 2,
+         shift: float = 0.0, lattice: str | None = None) -> dict:  # fmt: skip
     """The real lattice cantilever: `along` x `across` x `across` cells between end plates,
-    along X; root face held, tip face pushed in -Z. Compare with homogenised.py."""
+    along X; root face held, tip face pushed in -Z. Compare with homogenised.py. `shift`
+    moves the beam's sides through the lattice in Y and Z (mm): where its faces cut it."""
     length, side = along * CELL, across * CELL
     total = length + 2 * PLATE
+    s0, s1 = shift, shift + side
+    lattice = lattice or lattice_everywhere(wall)
     script = f"""// Gyroid cantilever: {along} x {across} x {across} cells of {CELL} mm, {wall} mm
-// sheets, between {PLATE} mm end plates.
-let core = intersection(cuboid([{PLATE}, 0, 0], [{PLATE + length}, {side}, {side}]), gyroid({CELL}, {wall}));
-union(cuboid([0, 0, 0], [{PLATE}, {side}, {side}]), core, cuboid([{PLATE + length}, 0, 0], [{total}, {side}, {side}]))
+// sheets, between {PLATE} mm end plates; meshed in the window [0, {s0}, {s0}] to [{total}, {s1}, {s1}].
+union(cuboid([0, {s0}, {s0}], [{PLATE}, {s1}, {s1}]), {lattice}, cuboid([{PLATE + length}, {s0}, {s0}], [{total}, {s1}, {s1}]))
 """
-    name = f"beam_a{along}_c{across}_w{wall}_m{mesh}"
+    name = f"beam_a{along}_c{across}_w{wall}_s{shift}_m{mesh}"
     rhai = work / f"{name}.rhai"
     rhai.write_text(script)
-    meshed = export(rhai, work / f"{name}.inp", mesh)
+    meshed = export(rhai, work / f"{name}.inp", mesh, window=[0, s0, s0, total, s1, s1])
     pressed = ccx.press(work / f"{name}.inp", ES, NU, faces="x", along="z", workdir=work / name)
     return {
         "case": "beam",
         "along": along,
         "across": across,
         "wall_mm": wall,
+        "shift_mm": shift,
         "mesh_mm": mesh,
         "tetrahedra": meshed["tetrahedra"],
+        "volume": meshed["volume"],
         "k_N_per_mm": pressed["stiffness_N_per_mm"],
+        "solver": pressed["solver"],
         "solve_s": pressed["solve_s"],
     }
 
 
-def shear(wall: float, mesh: float, work: Path, cells: int = 2, e_star: float | None = None) -> dict:
+def shear(
+    wall: float, mesh: float, work: Path, cells: int = 2, e_star: float | None = None
+) -> dict:
     """Shear: the sandwich's bottom held, its top plate pushed along X. With `e_star`, the
     same for a solid block of that isotropic material (nu 0.3), the core's size, in place
     of the lattice: the ratio shows how well an isotropic E* carries the lattice's shear."""
@@ -159,6 +181,11 @@ def main() -> None:
     ap.add_argument("--work", type=Path, default=Path("/tmp/clay-lattice"))
     ap.add_argument("--out", type=Path, help="append results here, one JSON per line")
     ap.add_argument("--beam", action="store_true", help="the cantilever instead of the cubes")
+    ap.add_argument("--across", type=int, default=2, help="with --beam: cells across")
+    ap.add_argument("--along", type=int, default=6, help="with --beam: cells along")
+    ap.add_argument(
+        "--shift", type=float, default=0.0, help="with --beam: where its sides cut the lattice"
+    )
     ap.add_argument("--shear", action="store_true", help="shear the cubes instead")
     ap.add_argument("--solid", type=float, nargs="*", help="with --shear: solid blocks of these E*")
     a = ap.parse_args()
@@ -181,7 +208,7 @@ def main() -> None:
     if a.beam:
         for wall in a.walls:
             for mesh in a.mesh:
-                emit(beam(wall, mesh, a.work))
+                emit(beam(wall, mesh, a.work, a.along, a.across, a.shift))
         return
     for cells in a.cells:
         for wall in a.walls:

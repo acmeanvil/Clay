@@ -21,9 +21,33 @@ import sys
 import time
 from pathlib import Path
 
-CCX = os.environ.get(
-    "CCX", str(Path(__file__).resolve().parents[3] / "Puzzle/.pixi/envs/calculix/bin/ccx")
+# Puzzle's checkout: $PUZZLE, or next to Clay's.
+PUZZLE = Path(os.environ.get("PUZZLE", Path(__file__).resolve().parents[3] / "Puzzle"))
+PUZZLE_ENVS = PUZZLE / ".pixi/envs"
+
+
+def _ccx(env: str) -> Path | None:
+    """CalculiX in one of Puzzle's environments (Linux and macOS, or Windows layout)."""
+    for rel in ("bin/ccx", "Library/bin/ccx.exe"):
+        if (PUZZLE_ENVS / env / rel).exists():
+            return PUZZLE_ENVS / env / rel
+    return None
+
+
+# Puzzle's PARDISO build (`pixi run build-calculix`) when it's there: a direct solver,
+# exact and on these meshes faster than the iterative Cholesky solver (0.5% off).
+CCX = os.environ.get("CCX") or str(_ccx("calculix-pardiso") or _ccx("calculix") or "ccx")
+SOLVER = os.environ.get("CCX_SOLVER") or (
+    "PARDISO" if "calculix-pardiso" in CCX else "ITERATIVE CHOLESKY"
 )
+# Threads for CalculiX and its solver: $CLAY_THREADS, or every core. PARDISO does best on
+# physical cores (set 16 on a 16-core machine with 32 threads).
+THREADS = str(os.environ.get("CLAY_THREADS") or os.cpu_count() or 4)
+
+
+def solver_env() -> dict:
+    t = THREADS
+    return dict(os.environ, OMP_NUM_THREADS=t, MKL_NUM_THREADS=t, CCX_NPROC_EQUATION_SOLVER=t)
 
 
 def nodes_of(inp: Path) -> dict[int, tuple[float, float, float]]:
@@ -60,7 +84,7 @@ def press(
     push: float = 0.01,
     tol: float = 1e-3,
     workdir: Path | None = None,
-    solver: str = "ITERATIVE CHOLESKY",
+    solver: str = SOLVER,
     slide: bool = False,
     faces: str = "z",
     along: str = "z",
@@ -93,11 +117,8 @@ def press(
     )
     (work / "press.inp").write_text(deck)
     t = time.time()
-    cpus = str(os.cpu_count() or 4)
-    env = dict(os.environ, OMP_NUM_THREADS=cpus, CCX_NPROC_EQUATION_SOLVER=cpus)
-    run = subprocess.run(
-        [CCX, "-i", "press"], cwd=work, env=env, capture_output=True, text=True
-    )
+    env = solver_env()
+    run = subprocess.run([CCX, "-i", "press"], cwd=work, env=env, capture_output=True, text=True)
     seconds = time.time() - t
     dat = (work / "press.dat").read_text() if (work / "press.dat").exists() else ""
     m = re.search(r"total force.*?\n\s*\n?\s*([-\dE.+]+)\s+([-\dE.+]+)\s+([-\dE.+]+)", dat, re.S)
@@ -123,7 +144,7 @@ def main() -> None:
     ap.add_argument("--E", type=float, default=68900.0, help="MPa (default: aluminium)")
     ap.add_argument("--nu", type=float, default=0.33)
     ap.add_argument("--push", type=float, default=0.01, help="mm")
-    ap.add_argument("--solver", default="ITERATIVE CHOLESKY", help="SPOOLES, ITERATIVE CHOLESKY, ...")
+    ap.add_argument("--solver", default=SOLVER, help="SPOOLES, ITERATIVE CHOLESKY, ...")
     ap.add_argument("--slide", action="store_true", help="bottom held in Z only")
     a = ap.parse_args()
     out = press(a.mesh, a.E, a.nu, a.push, solver=a.solver, slide=a.slide)

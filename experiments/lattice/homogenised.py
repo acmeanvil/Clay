@@ -20,6 +20,7 @@ import time
 from pathlib import Path
 
 import gmsh
+
 from puzzle.geometry import gmsh_session, import_step
 from puzzle.materials import add_library_material
 from puzzle.model import (
@@ -58,10 +59,12 @@ def beam(
     work: Path | None = None,
     samples: int = 0,
     g_star: float | None = None,
+    inset: float = 0.0,
 ) -> dict:
     """Stiffness (N/mm) of the homogenised cantilever; lengths in mm, E* in MPa. With
     `g_star` (MPa), the core is cubic, as a gyroid is (E1 = E2 = E3 = E*, nu, and its own
-    shear modulus), instead of isotropic."""
+    shear modulus), instead of isotropic. `inset` (mm) moves the core's four free faces in:
+    the surface correction measured by `slab.py`."""
     work = Path(work or tempfile.mkdtemp(prefix="clay-homog-"))
     work.mkdir(parents=True, exist_ok=True)
     step = work / "beam.step"
@@ -71,7 +74,14 @@ def beam(
         occ = gmsh.model.occ
         boxes = [
             occ.addBox(0, 0, 0, plate * mm, width * mm, height * mm),
-            occ.addBox(plate * mm, 0, 0, length * mm, width * mm, height * mm),
+            occ.addBox(
+                plate * mm,
+                inset * mm,
+                inset * mm,
+                length * mm,
+                (width - 2 * inset) * mm,
+                (height - 2 * inset) * mm,
+            ),  # fmt: skip
             occ.addBox((plate + length) * mm, 0, 0, plate * mm, width * mm, height * mm),
         ]
         occ.fragment([(3, boxes[0])], [(3, b) for b in boxes[1:]])
@@ -79,6 +89,7 @@ def beam(
         gmsh.write(str(step))
     model = import_step(step)
     bodies = [e for e in model.of_dim(3)]
+
     # The core is the body whose middle lies mid-length.
     def mid_x(e):
         return (e.bbox[0] + e.bbox[3]) / 2
@@ -156,6 +167,7 @@ def beam(
         "G_star_MPa": g_star,
         "samples": sampled,
         "E_star_MPa": e_star,
+        "inset_mm": inset,
         "nu_star": nu_star,
         "length_mm": length,
         "size_mm": size,
@@ -203,11 +215,23 @@ def main() -> None:
     ap.add_argument("--height", type=float, default=20.0)
     ap.add_argument("--plate", type=float, default=2.0)
     ap.add_argument("--size", type=float, nargs="+", default=[2.0])
+    ap.add_argument("--inset", type=float, default=0.0, help="the core's free faces moved in, mm")
     ap.add_argument("--samples", type=int, default=0, help="von Mises samples along X")
     ap.add_argument("--out", type=Path, help="write the last result here as JSON")
     a = ap.parse_args()
     for size in a.size:
-        out = beam(a.E, a.nu, a.length, a.width, a.height, a.plate, size, samples=a.samples, g_star=a.G)
+        out = beam(
+            a.E,
+            a.nu,
+            a.length,
+            a.width,
+            a.height,
+            a.plate,
+            size,
+            samples=a.samples,
+            g_star=a.G,
+            inset=a.inset,
+        )
         shown = {k: v for k, v in out.items() if k != "samples"}
         if out["samples"]:
             shown["samples"] = len(out["samples"])

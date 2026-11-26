@@ -38,9 +38,7 @@ def field_text(samples: list[list[float]], radius: float) -> str:
 
 
 def core(lattice: str) -> str:
-    return (
-        f"intersection(cuboid([{PLATE}, 0, 0], [{PLATE + LENGTH}, {SIDE}, {SIDE}]), {lattice})"
-    )
+    return f"intersection(cuboid([{PLATE}, 0, 0], [{PLATE + LENGTH}, {SIDE}, {SIDE}]), {lattice})"
 
 
 def beam_script(lattice: str) -> str:
@@ -76,13 +74,17 @@ def main() -> None:
     lo_w, hi_w = a.uniform, 0.25 * CELL
     for _ in range(7):
         mid = (lo_w + hi_w) / 2
-        v = volume(core(f"gyroid_graded({CELL}, {a.low}, {mid}, {field})"), a.work, "graded_core", 0.6)
+        v = volume(
+            core(f"gyroid_graded({CELL}, {a.low}, {mid}, {field})"), a.work, "graded_core", 0.6
+        )
         if v < target:
             lo_w = mid
         else:
             hi_w = mid
     high = (lo_w + hi_w) / 2
-    graded_core = volume(core(f"gyroid_graded({CELL}, {a.low}, {high}, {field})"), a.work, "graded_core", 0.6)
+    graded_core = volume(
+        core(f"gyroid_graded({CELL}, {a.low}, {high}, {field})"), a.work, "graded_core", 0.6
+    )
 
     results = {"uniform_wall": a.uniform, "graded_walls": [a.low, round(high, 3)],
                "core_volume_uniform": target, "core_volume_graded": graded_core}  # fmt: skip

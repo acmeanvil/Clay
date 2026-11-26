@@ -97,13 +97,13 @@ def compress(
     )
     mat = add_library_material(p, MATERIAL)
     if material and "ortho" in material:
-        mat.models = MaterialModels(orthotropic_elasticity=OrthotropicElasticity(**material["ortho"]))
+        mat.models = MaterialModels(
+            orthotropic_elasticity=OrthotropicElasticity(**material["ortho"])
+        )
     elif material:
         mat.properties["youngs_modulus"] = qty(material["E"], "Pa")
         mat.properties["poissons_ratio"] = qty(material["nu"], "1")
-    mesh = p.add(
-        MeshRecipe(name="Tets", global_size=qty(size_mm, "mm"), element_order=order)
-    )
+    mesh = p.add(MeshRecipe(name="Tets", global_size=qty(size_mm, "mm"), element_order=order))
     comp = p.add(
         Component(
             name="Press",
