@@ -47,6 +47,35 @@ overrides in `Cargo.toml`. CI (`.github/workflows/ci.yml`) runs, in two jobs, `c
 `cargo clippy --release --workspace --all-targets -- -D warnings` and the tests; run the
 same before pushing.
 
+## Machines
+
+Development moved on 2026-11-26 from the Mac to a Windows workstation, working in WSL2
+(Ubuntu 26.04, given 16 processors and 64 GB in `%UserProfile%\.wslconfig`). The Mac still
+runs studies.
+
+- **Work inside WSL, under `~`:** Clay at `~/Clay`, Puzzle beside it at `~/Puzzle`. Not on
+  `/mnt/c`: the Windows file system is slow from Linux, and Windows programs on the PATH
+  mix path styles.
+- **Set up a machine** with `bash experiments/lattice/setup_wsl.sh`: Rust, pixi, Puzzle's
+  environments, CalculiX with PARDISO, Clay's build and tests, then one periodic cell
+  checked against the Mac's E*/Es = 0.2202. Open a new shell afterwards so `cargo` is on
+  the PATH.
+- **Solvers here that the Mac lacks:** PARDISO (`calculix-pardiso`) and native Code_Aster
+  (`code-aster`); MKL has no arm64 build, and Code_Aster runs on a Mac only through Docker.
+- **`CLAY_THREADS`** sets CalculiX's threads (8 on this machine; PARDISO does best on
+  physical cores). It doesn't touch Clay's own meshing pool (`MESH_THREADS` in
+  `measure.rs`).
+- **Studies:** `run_m2.sh` runs from `experiments/lattice`, so `OUT` is relative to it,
+  one folder per machine so results merge without conflicts:
+
+  ```sh
+  cd ~/Clay && CLAY_THREADS=8 OUT=results/m2b-wsl \
+    nohup bash experiments/lattice/run_m2.sh cells slabs beams > ~/m2b-wsl.log 2>&1 &
+  python3 experiments/lattice/monitor.py      # progress, CPU, memory, the log; q quits
+  ```
+
+  Keep a WSL window open while it runs: WSL can shut down when the last one closes.
+
 ## Rules the tests enforce
 
 - Every task's reference solution and every `tasks/right/` design passes; every

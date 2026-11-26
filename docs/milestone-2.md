@@ -28,7 +28,9 @@ facets"), even for a box. So Clay makes the volume mesh itself:
 Checked on a 20 × 20 × 24 mm block in uniaxial compression (k = EA/H = 1,148,333 N/mm):
 1.2% low at 1 mm cells (sharp edges come out chamfered across about a cell), converging as
 cells shrink. CalculiX's iterative Cholesky solver is 13× faster than SPOOLES and within
-about 0.5% (PARDISO and PaStiX aren't in this build).
+about 0.5% (PARDISO and PaStiX weren't in the first build). `ccx.py` now uses PARDISO, a
+direct solver, wherever Puzzle's `calculix-pardiso` build is installed (on x86_64, as on
+the WSL workstation: MKL has no arm64 build), and iterative Cholesky otherwise.
 
 Route B runs in Puzzle itself ([`homogenised.py`](../experiments/lattice/homogenised.py)):
 OCC boxes, Puzzle's mesher and CalculiX adapter, isotropic or (for a gyroid) cubic
@@ -95,7 +97,7 @@ quite match: the thickest wall reached the gyroid's limit of a quarter of the ce
   (Puzzle has `*EQUATION` periodicity).
 - **Puzzle reading volume meshes**, so route A runs in Puzzle too (a Puzzle decision: ADR
   0014 / 0072, frozen until its review is on `main`).
-- **Thermal**, and Code_Aster for large structural and thermal models (on a Mac through its
-  Docker image).
+- **Thermal**, and Code_Aster for large structural and thermal models (native on the WSL
+  workstation, in Puzzle's `code-aster` environment; on a Mac through its Docker image).
 - **The loop by agent:** today scripts drive it; an agent driving both MCP servers
   (Clay's and Puzzle's) is the target.
