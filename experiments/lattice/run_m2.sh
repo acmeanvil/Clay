@@ -15,8 +15,15 @@
 #   aster     Code_Aster checked against CalculiX: a bar, then the 3-cell beam with each of
 #             its linear solvers (time and peak memory: which can take the fine beam)
 #   fine      the 3-cell 1.5 mm beam at 0.25 mm, on its own (roughly 80-100 GB)
+#
+# CalculiX solves with its iterative Cholesky solver here, not PARDISO: PARDISO's direct
+# factor ran out of 64 GB on the 4 x 3 beam (1.15M tetrahedra, 62 GB resident). The
+# iterative solver needs a fraction of the memory, is slower, and on these meshes reads
+# about 0.5% off PARDISO. CCX_SOLVER=PARDISO puts the direct solver back. (The aster
+# stage keeps PARDISO for its CalculiX reference, which must be exact.)
 set -uo pipefail
 cd "$(dirname "$0")"
+export CCX_SOLVER="${CCX_SOLVER:-ITERATIVE CHOLESKY}"
 out="${OUT:-results/m2b}"  # another machine: OUT=results/m2b-<name>, merged later
 mkdir -p "$out"
 work="${WORK:-/tmp/clay-m2}"
@@ -35,6 +42,7 @@ bar() {
     fail aster bar "$@"
 }
 
+echo "CalculiX solver: $CCX_SOLVER"
 for stage in "$@"; do
     echo "== $stage ($(date +%H:%M))"
     case "$stage" in
@@ -63,10 +71,12 @@ for stage in "$@"; do
         # Code_Aster: a solid bar against CalculiX (they should agree to about 6 digits;
         # 2618.889 N/mm on the Mac), then the 3-cell beam with CalculiX and each of
         # Code_Aster's linear solvers, for k, time and peak memory. petsc needs a parallel
-        # build and may fail; the rest should agree with CalculiX to about 1e-6.
-        bar --method mumps
-        bar --method gcpc-sp
-        beam --walls 1.5 --mesh 0.5 --along 3
+        # build: conda-forge's Code_Aster 18.1 is sequential, so it fails ("PETSc n'est pas
+        # installé"). The rest agree with CalculiX to about 1e-7 (checked on a bar in WSL).
+        # The CalculiX reference here is PARDISO (small solves, and it must be exact).
+        CCX_SOLVER=PARDISO bar --method mumps
+        CCX_SOLVER=PARDISO bar --method gcpc-sp
+        CCX_SOLVER=PARDISO beam --walls 1.5 --mesh 0.5 --along 3
         beam --walls 1.5 --mesh 0.5 --along 3 --solver aster:mumps
         beam --walls 1.5 --mesh 0.5 --along 3 --solver aster:mumps-ooc
         beam --walls 1.5 --mesh 0.5 --along 3 --solver aster:gcpc-sp
