@@ -18,6 +18,7 @@ use rhai::{Array, Dynamic, Engine, EvalAltResult, Map};
 use serde::Serialize;
 
 use crate::design::{self, SCRIPT_TIME_LIMIT};
+use crate::params::{self, Overrides, Param};
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -73,6 +74,11 @@ pub enum Csg {
         shape: Box<Csg>,
         axis: usize,
     },
+    /// A shape named with `feature(name, shape)`: the shape itself, with its name kept.
+    Feature {
+        name: String,
+        shape: Box<Csg>,
+    },
     /// Only a field describes it: `what` says what it was, and `envelope` is the exact
     /// outer shape where there is one (the part an `infill` fills).
     Implicit {
@@ -88,9 +94,10 @@ impl Csg {
             Csg::Implicit { .. } => false,
             Csg::Union { of } | Csg::Intersection { of } => of.iter().all(Csg::is_exact),
             Csg::Difference { from, cut } => from.is_exact() && cut.is_exact(),
-            Csg::Move { shape, .. } | Csg::Rotate { shape, .. } | Csg::Mirror { shape, .. } => {
-                shape.is_exact()
-            }
+            Csg::Move { shape, .. }
+            | Csg::Rotate { shape, .. }
+            | Csg::Mirror { shape, .. }
+            | Csg::Feature { shape, .. } => shape.is_exact(),
             _ => true,
         }
     }
@@ -108,6 +115,8 @@ impl Csg {
 pub struct Construction {
     pub part: Csg,
     pub features: Vec<(String, Csg)>,
+    /// What the script declared with `param`, in order.
+    pub parameters: Vec<Param>,
 }
 
 impl Construction {
@@ -123,6 +132,7 @@ impl Construction {
             units: &'a str,
             part: Named<'a>,
             features: Vec<Named<'a>>,
+            parameters: &'a [Param],
         }
         let out = Out {
             units: "mm",
@@ -140,6 +150,7 @@ impl Construction {
                     shape: c,
                 })
                 .collect(),
+            parameters: &self.parameters,
         };
         serde_json::to_string_pretty(&out).expect("serialisable")
     }
@@ -189,21 +200,33 @@ fn shape(v: &Dynamic) -> Csg {
 /// Record a design's construction. Errors mean the script uses something this engine
 /// doesn't know; the field engine is the authority on whether a script is valid.
 pub fn record(script: &str) -> Result<Construction, String> {
-    record_within(script, SCRIPT_TIME_LIMIT)
+    record_with(script, &Overrides::new())
 }
 
-/// `record` with its own time limit, so tests needn't wait for the real one.
-fn record_within(script: &str, limit: Duration) -> Result<Construction, String> {
+/// `record`, with other values for some of the script's parameters.
+pub fn record_with(script: &str, overrides: &Overrides) -> Result<Construction, String> {
+    record_within(script, overrides, SCRIPT_TIME_LIMIT)
+}
+
+/// `record_with` with its own time limit, so tests needn't wait for the real one.
+fn record_within(
+    script: &str,
+    overrides: &Overrides,
+    limit: Duration,
+) -> Result<Construction, String> {
     let named: Arc<Mutex<Vec<(String, Csg)>>> = Arc::default();
-    let engine = engine(named.clone(), limit);
+    let mut engine = engine(named.clone(), limit);
+    let declared = params::register(&mut engine, overrides);
     let value: Dynamic = engine.eval(script).map_err(|e| match *e {
         EvalAltResult::ErrorTerminated(_, pos) => design::time_limit_message(limit, pos),
         e => e.to_string(),
     })?;
+    let parameters = declared.finish(overrides)?;
     let features = named.lock().unwrap().clone();
     Ok(Construction {
         part: shape(&value),
         features,
+        parameters,
     })
 }
 
@@ -415,7 +438,10 @@ fn engine(named: Arc<Mutex<Vec<(String, Csg)>>>, limit: Duration) -> Engine {
         move |name: rhai::ImmutableString, s: Dynamic| -> R<Csg> {
             let c = shape(&s);
             design::name_feature(&named, &name, c.clone())?;
-            Ok(c)
+            Ok(Csg::Feature {
+                name: name.to_string(),
+                shape: Box::new(c),
+            })
         },
     );
     // Only fields: lattices, skins, offsets, blends and everything 2D.
@@ -543,7 +569,8 @@ mod tests {
     #[test]
     fn endless_loops_are_stopped() {
         for script in ["loop {}", "fn f() { while true { let a = 1; } } f()"] {
-            let e = record_within(script, Duration::from_millis(50)).unwrap_err();
+            let e =
+                record_within(script, &Overrides::new(), Duration::from_millis(50)).unwrap_err();
             assert!(e.contains("is a loop endless?"), "{script}: {e}");
         }
     }
@@ -618,6 +645,78 @@ mod tests {
             record("union(feature(\"pin\", sphere(1)), feature(\"pin\", sphere(2)))").unwrap_err();
         assert!(e.contains("two features named \"pin\""), "{e}");
         assert!(e.contains("union"), "{e}");
+    }
+
+    #[test]
+    fn feature_names_are_checked_alike_by_both_engines() {
+        let refused = |script: &str| {
+            let built = match crate::Design::build(script) {
+                Err(crate::BuildError::Script(m)) => m,
+                other => panic!("{script}: {:?}", other.err()),
+            };
+            assert_eq!(record(script).unwrap_err(), built, "{script}");
+            built
+        };
+        for name in ["", "bolt holes", "hole/top", "hole.1", "trou_é"] {
+            let e = refused(&format!("feature(\"{name}\", sphere(1))"));
+            assert!(e.contains("letters (A-Z, a-z), digits, _ and -"), "{e}");
+        }
+        let e = refused("union(feature(\"Pin\", sphere(1)), feature(\"pin\", sphere(2)))");
+        assert!(e.contains("\"Pin\" and \"pin\" differ only by case"), "{e}");
+        for name in ["hole_1", "Hole-2", "7"] {
+            let script = format!("feature(\"{name}\", sphere(1))");
+            crate::Design::build(&script).unwrap();
+            record(&script).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_feature_keeps_its_name_in_the_parts_tree() {
+        let c = record(
+            "let holes = feature(\"holes\", union(hole([5, 5], 3, -1, 6), hole([15, 5], 3, -1, 6)));
+             let boss = feature(\"boss\", cylinder([10, 5], 2, 4, 9));
+             let plate = union(cuboid([0, 0, 0], [20, 10, 5]), boss);
+             move(difference(plate, holes), [1, 2, 3])",
+        )
+        .unwrap();
+        assert!(c.part.is_exact());
+        let json: serde_json::Value = serde_json::from_str(&c.to_json()).unwrap();
+        let part = &json["part"];
+        assert_eq!(part["exact"], true);
+        assert_eq!(part["shape"]["kind"], "move");
+        let cut = &part["shape"]["shape"];
+        assert_eq!(cut["kind"], "difference");
+        for (node, name, inner) in [
+            (&cut["cut"], "holes", "union"),
+            (&cut["from"]["of"][1], "boss", "cylinder"),
+        ] {
+            assert_eq!(node["kind"], "feature");
+            assert_eq!(node["name"], name);
+            assert_eq!(node["shape"]["kind"], inner);
+        }
+        // The list of features holds the shapes themselves.
+        assert_eq!(json["features"][0]["name"], "holes");
+        assert_eq!(json["features"][0]["shape"], cut["cut"]["shape"]);
+        // A name doesn't make a field exact.
+        let c = record("union(feature(\"ball\", sphere(1)), feature(\"wave\", x))").unwrap();
+        assert!(!c.part.is_exact());
+        assert!(c.features[0].1.is_exact() && !c.features[1].1.is_exact());
+    }
+
+    #[test]
+    fn parameters_are_in_the_json() {
+        let script = "let t = param(\"t\", 8, #{ min: 3, max: 12.5, unit: \"mm\" }); sphere(t)";
+        let c = record_with(script, &Overrides::from([("t".to_string(), 7.0)])).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&c.to_json()).unwrap();
+        assert_eq!(
+            json["parameters"],
+            serde_json::json!([{
+                "name": "t", "value": 7.0, "default": 8.0, "min": 3.0, "max": 12.5, "unit": "mm"
+            }])
+        );
+        let none = record("sphere(1)").unwrap().to_json();
+        let json: serde_json::Value = serde_json::from_str(&none).unwrap();
+        assert_eq!(json["parameters"], serde_json::json!([]));
     }
 
     #[test]

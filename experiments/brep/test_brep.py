@@ -34,6 +34,10 @@ def difference(a, b):
     return {"kind": "difference", "from": a, "cut": b}
 
 
+def feature(name, shape):
+    return {"kind": "feature", "name": name, "shape": shape}
+
+
 def implicit(what, envelope=None):
     return {"kind": "implicit", "what": what, "envelope": envelope}
 
@@ -42,6 +46,9 @@ PLATE = cuboid([0, 0, 0], [40, 20, 5])
 HOLE_1 = cylinder([10, 10], 3.3)
 HOLE_2 = cylinder([30, 10], 3.3)
 PART = difference(PLATE, {"kind": "union", "of": [HOLE_1, HOLE_2]})
+NAMED_PART = difference(
+    feature("plate", PLATE), feature("holes", {"kind": "union", "of": [HOLE_1, HOLE_2]})
+)
 
 
 def run(folder: Path, name: str, part: dict, features=(), *flags):
@@ -64,8 +71,8 @@ def run(folder: Path, name: str, part: dict, features=(), *flags):
 
 def report(done) -> dict:
     assert done.returncode == 0, done.stderr
-    # OCCT prints its own transfer messages to stdout before the JSON.
-    return json.loads(done.stdout[done.stdout.index('{\n  "step"') :])
+    # Stdout is the JSON object and nothing else: OCCT's own messages go to stderr.
+    return json.loads(done.stdout)
 
 
 def solids_in(step: Path) -> int:
@@ -86,6 +93,7 @@ def close(a: float, b: float) -> bool:
 def refused(folder: Path, name: str, part: dict, *words: str) -> None:
     done, step = run(folder, name, part)
     assert done.returncode != 0, f"{name} was not refused: {done.stdout}"
+    assert done.stdout == "", f"{name} wrote to stdout: {done.stdout!r}"
     for word in words:
         assert word in done.stderr, f"{name}: {word!r} not in {done.stderr!r}"
     assert not step.exists(), f"{name} left a STEP file"
@@ -108,6 +116,22 @@ def check_plate(folder: Path) -> None:
     assert solids_in(step) == 3
 
 
+def check_features(folder: Path) -> None:
+    # A feature node builds as the shape inside it, wherever it is in the tree.
+    done, step = run(folder, "named", NAMED_PART, [("holes", feature("holes", HOLE_1))])
+    out = report(done)
+    assert out["part"] == "exact"
+    assert out["solids"] == 1
+    assert close(out["volumes_mm3"]["part"], HOLED), out
+    assert close(out["volumes_mm3"]["holes"], math.pi * 3.3**2 * 7), out
+    assert solids_in(step) == 1
+
+    done, step = run(folder, "named_root", feature("body", feature("all", NAMED_PART)))
+    out = report(done)
+    assert out["part"] == "exact"
+    assert close(out["volumes_mm3"]["part"], HOLED), out
+
+
 def check_envelopes(folder: Path) -> None:
     done, step = run(folder, "infill", implicit("infill", PART))
     out = report(done)
@@ -115,9 +139,19 @@ def check_envelopes(folder: Path) -> None:
     assert close(out["volumes_mm3"]["part (exact envelope; infill inside)"], HOLED), out
     assert solids_in(step) == 1
 
+    # A feature around the implicit root leaves it the root, with features inside it too.
+    done, step = run(folder, "named_infill", feature("core", implicit("infill", NAMED_PART)))
+    out = report(done)
+    assert out["part"] == "envelope only"
+    assert close(out["volumes_mm3"]["part (exact envelope; infill inside)"], HOLED), out
+    assert solids_in(step) == 1
+
     refused(folder, "shell_in_infill", implicit("infill", implicit("shell", PLATE)), "shell")
     refused(folder, "infill_in_difference", difference(implicit("infill", PLATE), HOLE_1), "infill")
+    named = difference(feature("core", implicit("infill", PLATE)), HOLE_1)
+    refused(folder, "named_infill_in_difference", named, "infill")
     refused(folder, "field", implicit("gyroid"), "gyroid")
+    refused(folder, "named_field", feature("lattice", implicit("gyroid")), "gyroid")
 
 
 def check_failures(folder: Path) -> None:
@@ -144,7 +178,7 @@ def check_failures(folder: Path) -> None:
 def main() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         folder = Path(tmp)
-        for check in (check_plate, check_envelopes, check_failures):
+        for check in (check_plate, check_features, check_envelopes, check_failures):
             check(folder)
             print(f"ok {check.__name__}")
 

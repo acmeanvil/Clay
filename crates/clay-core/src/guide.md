@@ -76,7 +76,8 @@ stretched axes (never thinner): build to size where wall thickness matters. `PI`
 `feature("name", shape)` returns `shape` unchanged and records it, so `measure` reports its
 exact bounds, center and size. Name each thing you'll need to check on its own, for example
 each bolt hole: `let h1 = feature("hole_1", hole([15, 17], 6.6, -1, 7));`. A feature that
-is a union of several holes is measured as one block. Each name can be used only once.
+is a union of several holes is measured as one block. A name holds only letters, digits,
+`_` and `-`, and can be used only once, whatever its case (`Pin` and `pin` clash).
 
 ## Example
 
@@ -92,6 +93,25 @@ for i in 0..3 {
 }
 let cut = union(bore, pins[0], pins[1], pins[2]);
 infill(difference(disc, cut), schwarz_p(10, 1.2), 1.5)
+```
+
+## Parameters
+
+`param("name", default, #{ min: …, max: …, unit: "mm" })` declares a number that can later be
+given another value without editing the script, and returns it as a decimal. `min`, `max` and
+`unit` are all required; `unit` is `"mm"`, `"deg"` or `""` and nothing is converted. A value
+outside `min` to `max` is refused. Declare parameters at the top of the script, each once, not
+inside a `fn`: pass them to the `fn` as arguments.
+
+```rhai
+// A door wedge whose length and slope can be changed.
+let length = param("length", 90, #{ min: 60, max: 140, unit: "mm" });
+let slope = param("slope", 10, #{ min: 5, max: 20, unit: "deg" });
+fn wedge(l, angle) {
+    let above = rotate_y(cuboid([-10, -1, 0], [2 * l, 31, 2 * l]), -angle);
+    difference(cuboid([0, 0, 0], [l, 30, l]), above)
+}
+wedge(length, slope)
 ```
 
 ## Checking your work

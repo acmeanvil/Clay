@@ -8,6 +8,7 @@ use fidget::context::Tree;
 use fidget::jit::JitShape;
 
 use crate::bounds;
+use crate::params::{self, Overrides, Param};
 
 /// Clay's functions on top of Fidget's (cylinder, hole, gyroid, shell, …).
 pub const PRELUDE: &str = include_str!("prelude.rhai");
@@ -87,6 +88,8 @@ pub struct Design {
     /// about 2 mm to spare on each side. `measure` gives exact ones.
     pub bounds: Aabb,
     pub features: Vec<Feature>,
+    /// What the script declared with `param`, in order.
+    pub parameters: Vec<Param>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -136,13 +139,23 @@ impl std::error::Error for BuildError {}
 impl Design {
     /// Run a design script and bound the result.
     pub fn build(script: &str) -> Result<Design, BuildError> {
-        Design::build_within(script, SCRIPT_TIME_LIMIT)
+        Design::build_with(script, &Overrides::new())
     }
 
-    /// `build` with its own time limit, so tests needn't wait for the real one.
-    fn build_within(script: &str, limit: Duration) -> Result<Design, BuildError> {
+    /// `build`, with other values for some of the script's parameters.
+    pub fn build_with(script: &str, overrides: &Overrides) -> Result<Design, BuildError> {
+        Design::build_within(script, overrides, SCRIPT_TIME_LIMIT)
+    }
+
+    /// `build_with` with its own time limit, so tests needn't wait for the real one.
+    fn build_within(
+        script: &str,
+        overrides: &Overrides,
+        limit: Duration,
+    ) -> Result<Design, BuildError> {
         let named = Arc::new(Mutex::new(Vec::<(String, Tree)>::new()));
-        let engine = engine(named.clone(), limit);
+        let mut engine = engine(named.clone(), limit);
+        let declared = params::register(&mut engine, overrides);
         let value: rhai::Dynamic = engine.eval(script).map_err(|e| match *e {
             rhai::EvalAltResult::ErrorTerminated(_, pos) => {
                 BuildError::Script(time_limit_message(limit, pos))
@@ -162,6 +175,7 @@ impl Design {
             }
             e => BuildError::Script(with_hint(e.to_string())),
         })?;
+        let parameters = declared.finish(overrides).map_err(BuildError::Script)?;
         let type_name = value.type_name().to_string();
         let tree = value
             .try_cast::<Tree>()
@@ -178,6 +192,7 @@ impl Design {
             tree,
             bounds,
             features,
+            parameters,
         })
     }
 
@@ -233,13 +248,33 @@ pub(crate) fn time_limit_message(limit: Duration, pos: rhai::Position) -> String
 }
 
 /// Record a named feature. A name can be used once: looking a feature up by name would
-/// only ever find the first.
+/// only ever find the first. Names that differ only by case are refused too, and names are
+/// kept to characters that are safe in file names and paths; `/` is reserved for naming a
+/// feature's faces.
 pub(crate) fn name_feature<T>(
     named: &Mutex<Vec<(String, T)>>,
     name: &str,
     shape: T,
 ) -> Result<(), Box<rhai::EvalAltResult>> {
+    let allowed = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
+    if name.is_empty() || !name.chars().all(allowed) {
+        return Err(format!(
+            "the feature name \"{name}\" can't be used; name features with letters (A-Z, a-z), \
+             digits, _ and - only, like \"hole_1\""
+        )
+        .into());
+    }
     let mut named = named.lock().unwrap();
+    if let Some((other, _)) = named
+        .iter()
+        .find(|(n, _)| n != name && n.eq_ignore_ascii_case(name))
+    {
+        return Err(format!(
+            "the feature names \"{other}\" and \"{name}\" differ only by case; give each its \
+             own name"
+        )
+        .into());
+    }
     if named.iter().any(|(n, _)| n == name) {
         return Err(format!(
             "there are two features named \"{name}\"; name one feature holding their union, \
@@ -451,7 +486,7 @@ mod tests {
 
     #[test]
     fn endless_loops_are_stopped() {
-        let e = Design::build_within("loop {}", Duration::from_millis(50))
+        let e = Design::build_within("loop {}", &Overrides::new(), Duration::from_millis(50))
             .err()
             .unwrap();
         assert!(e.to_string().contains("is a loop endless?"), "{e}");

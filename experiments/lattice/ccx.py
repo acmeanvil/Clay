@@ -35,7 +35,9 @@ def _ccx(env: str) -> Path | None:
 
 
 # Puzzle's PARDISO build (`pixi run build-calculix`) when it's there: a direct solver,
-# exact and on these meshes faster than the iterative Cholesky solver (0.5% off).
+# exact and on these meshes faster than the iterative Cholesky solver. Without it, the
+# fallback is iterative Cholesky, which read 4.7-9.6% too stiff on the 6 x 2 x 2 gyroid
+# beams (docs/milestone-2.md): use its results with care.
 CCX = os.environ.get("CCX") or str(_ccx("calculix-pardiso") or _ccx("calculix") or "ccx")
 SOLVER = os.environ.get("CCX_SOLVER") or (
     "PARDISO" if "calculix-pardiso" in CCX else "ITERATIVE CHOLESKY"

@@ -9,6 +9,7 @@ mod csg;
 mod design;
 mod export;
 mod measure;
+mod params;
 mod render;
 mod tetmesh;
 
@@ -16,12 +17,13 @@ mod tetmesh;
 pub const GUIDE: &str = include_str!("guide.md");
 
 pub use bounds::SEARCH;
-pub use csg::{Construction, Csg, record};
+pub use csg::{Construction, Csg, record, record_with};
 pub use design::{Aabb, BuildError, Design, Feature, PRELUDE};
 pub use export::{Exported, Format, default_export_resolution, export};
 pub use measure::{
     FeatureStats, Measurement, OVERHANG_ANGLE, Overhang, WALL_TOLERANCE, WallStats,
     default_resolution, measure, mesh,
 };
+pub use params::{Overrides, Param};
 pub use render::{Rendered, Section, VIEW_NAMES, View, render};
 pub use tetmesh::{Quality, TetMesh};

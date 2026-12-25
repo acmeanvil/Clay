@@ -11,19 +11,19 @@
 #   slabs     the free-face inset δ: slabs 1–3 cells thick, and four phases
 #   beams     real-lattice cantilevers (route A) for the comparison
 #   converge  the same at finer meshes: cells and slabs at 0.4 and 0.25 mm, beams at 0.4
-#             (a 0.4 mm beam needs about 30 GB)
+#             (see the memory warnings there)
 #   aster     Code_Aster checked against CalculiX: a bar, then the 3-cell beam with each of
 #             its linear solvers (time and peak memory: which can take the fine beam)
 #   fine      the 3-cell 1.5 mm beam at 0.25 mm, on its own (roughly 80-100 GB)
 #
-# CalculiX solves with its iterative Cholesky solver here, not PARDISO: PARDISO's direct
-# factor ran out of 64 GB on the 4 x 3 beam (1.15M tetrahedra, 62 GB resident). The
-# iterative solver needs a fraction of the memory, is slower, and on these meshes reads
-# about 0.5% off PARDISO. CCX_SOLVER=PARDISO puts the direct solver back. (The aster
-# stage keeps PARDISO for its CalculiX reference, which must be exact.)
+# CalculiX solves with PARDISO, a direct solver; CCX_SOLVER overrides it. Don't use
+# ITERATIVE CHOLESKY for results: on the 6 x 2 x 2 beams at 0.5 mm it read 4.7-9.6% too
+# stiff, where PARDISO and Code_Aster agree (docs/milestone-2.md). PARDISO's factor ran out
+# of 64 GB on the 4 x 3 beam (1.15M tetrahedra, 62 GB resident), so that beam is solved
+# with Code_Aster's gcpc-sp instead (23.5 GB on the 6 x 2 x 2 1.5 mm beam, same answer).
 set -uo pipefail
 cd "$(dirname "$0")"
-export CCX_SOLVER="${CCX_SOLVER:-ITERATIVE CHOLESKY}"
+export CCX_SOLVER="${CCX_SOLVER:-PARDISO}"
 out="${OUT:-results/m2b}"  # another machine: OUT=results/m2b-<name>, merged later
 mkdir -p "$out"
 work="${WORK:-/tmp/clay-m2}"
@@ -57,14 +57,19 @@ for stage in "$@"; do
     beams)
         beam --walls 1.0 1.5 2.0 --mesh 0.5
         beam --walls 1.5 --mesh 0.5 --shift 2.5
-        beam --walls 1.5 --mesh 0.5 --along 4 --across 3
+        beam --walls 1.5 --mesh 0.5 --along 4 --across 3 --solver aster:gcpc-sp
         beam --walls 1.5 --mesh 0.5 --along 3
+        # Warning: not yet run with PARDISO at 0.4 mm. If it runs out of memory, add
+        # --solver aster:gcpc-sp as above.
         beam --walls 1.5 --mesh 0.4 --along 3
         ;;
     converge)
         cells --walls 1.0 2.0 --mesh 0.4 0.25
         slabs --walls 1.0 1.5 2.0 --cells 2 --mesh 0.4
         slabs --walls 1.0 1.5 2.0 --cells 2 --mesh 0.25
+        # Warning: these beams at 0.4 mm have about twice the tetrahedra of the 0.5 mm ones,
+        # more than PARDISO managed in 64 GB, and gcpc-sp may not fit either (35.6 GB for the
+        # 2.0 mm beam at 0.5 mm). Run them with more memory, or with --solver aster:gcpc-sp.
         beam --walls 1.0 1.5 2.0 --mesh 0.4
         ;;
     aster)
@@ -73,7 +78,7 @@ for stage in "$@"; do
         # Code_Aster's linear solvers, for k, time and peak memory. petsc needs a parallel
         # build: conda-forge's Code_Aster 18.1 is sequential, so it fails ("PETSc n'est pas
         # installé"). The rest agree with CalculiX to about 1e-7 (checked on a bar in WSL).
-        # The CalculiX reference here is PARDISO (small solves, and it must be exact).
+        # The CalculiX reference here is always PARDISO, whatever CCX_SOLVER says.
         CCX_SOLVER=PARDISO bar --method mumps
         CCX_SOLVER=PARDISO bar --method gcpc-sp
         CCX_SOLVER=PARDISO beam --walls 1.5 --mesh 0.5 --along 3
