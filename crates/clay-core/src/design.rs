@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use fidget::context::Tree;
 use fidget::jit::JitShape;
@@ -135,13 +136,17 @@ impl std::error::Error for BuildError {}
 impl Design {
     /// Run a design script and bound the result.
     pub fn build(script: &str) -> Result<Design, BuildError> {
+        Design::build_within(script, SCRIPT_TIME_LIMIT)
+    }
+
+    /// `build` with its own time limit, so tests needn't wait for the real one.
+    fn build_within(script: &str, limit: Duration) -> Result<Design, BuildError> {
         let named = Arc::new(Mutex::new(Vec::<(String, Tree)>::new()));
-        let engine = engine(named.clone());
+        let engine = engine(named.clone(), limit);
         let value: rhai::Dynamic = engine.eval(script).map_err(|e| match *e {
-            rhai::EvalAltResult::ErrorTerminated(_, pos) => BuildError::Script(format!(
-                "the script ran for over {} s and was stopped ({pos}): is a loop endless?",
-                SCRIPT_TIME_LIMIT.as_secs()
-            )),
+            rhai::EvalAltResult::ErrorTerminated(_, pos) => {
+                BuildError::Script(time_limit_message(limit, pos))
+            }
             // Fidget's `union` and `intersection` take an array, or up to 8 shapes as
             // separate arguments; more than 8 was "Function not found" with no reason.
             rhai::EvalAltResult::ErrorFunctionNotFound(ref sig, pos)
@@ -206,7 +211,70 @@ impl Design {
 }
 
 /// How long a design script may run before it's stopped.
-const SCRIPT_TIME_LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
+pub(crate) const SCRIPT_TIME_LIMIT: Duration = Duration::from_secs(20);
+
+// The next four are shared with the engine that records a design's construction (`csg.rs`),
+// so that the two accept the same scripts.
+
+/// Stop the engine's scripts once `limit` has passed, counted from now.
+pub(crate) fn limit_time(engine: &mut rhai::Engine, limit: Duration) {
+    let start = Instant::now();
+    engine.on_progress(move |count| {
+        (count % 1024 == 0 && start.elapsed() > limit).then(|| "script runtime exceeded".into())
+    });
+}
+
+/// What to say when `limit_time` stopped a script.
+pub(crate) fn time_limit_message(limit: Duration, pos: rhai::Position) -> String {
+    format!(
+        "the script ran for over {} s and was stopped ({pos}): is a loop endless?",
+        limit.as_secs_f32()
+    )
+}
+
+/// Record a named feature. A name can be used once: looking a feature up by name would
+/// only ever find the first.
+pub(crate) fn name_feature<T>(
+    named: &Mutex<Vec<(String, T)>>,
+    name: &str,
+    shape: T,
+) -> Result<(), Box<rhai::EvalAltResult>> {
+    let mut named = named.lock().unwrap();
+    if named.iter().any(|(n, _)| n == name) {
+        return Err(format!(
+            "there are two features named \"{name}\"; name one feature holding their union, \
+             `feature(\"{name}\", union([a, b, …]))`, or give each its own name"
+        )
+        .into());
+    }
+    named.push((name.to_string(), shape));
+    Ok(())
+}
+
+/// Maths on numbers that Rhai lacks: `square`, and `sqrt`, `sin` and the like of a whole
+/// number.
+pub(crate) fn register_number_maths(engine: &mut rhai::Engine) {
+    engine.register_fn("square", |v: f64| v * v);
+    engine.register_fn("square", |v: i64| (v as f64) * (v as f64));
+    type Unary = fn(f64) -> f64;
+    let whole: [(&str, Unary); 12] = [
+        ("sqrt", f64::sqrt),
+        ("sin", f64::sin),
+        ("cos", f64::cos),
+        ("tan", f64::tan),
+        ("asin", f64::asin),
+        ("acos", f64::acos),
+        ("atan", f64::atan),
+        ("exp", f64::exp),
+        ("ln", f64::ln),
+        ("floor", f64::floor),
+        ("ceil", f64::ceil),
+        ("round", f64::round),
+    ];
+    for (name, f) in whole {
+        engine.register_fn(name, move |v: i64| f(v as f64));
+    }
+}
 
 /// Fidget's Rhai engine, plus `feature()` and Clay's prelude.
 /// Add what to do to Rhai errors that don't say (both from the fourth live run).
@@ -230,49 +298,23 @@ fn with_hint(e: String) -> String {
     }
 }
 
-fn engine(named: Arc<Mutex<Vec<(String, Tree)>>>) -> rhai::Engine {
+fn engine(named: Arc<Mutex<Vec<(String, Tree)>>>, limit: Duration) -> rhai::Engine {
     let mut engine = fidget::rhai::engine();
     // Fidget stops scripts after 50,000 steps, which a lattice of a few hundred struts
     // already exceeds. Stop endless loops by time instead.
-    let start = std::time::Instant::now();
-    engine.on_progress(move |count| {
-        (count % 1024 == 0 && start.elapsed() > SCRIPT_TIME_LIMIT)
-            .then(|| "script runtime exceeded".into())
-    });
+    limit_time(&mut engine, limit);
     engine.register_fn(
         "feature",
-        move |name: rhai::ImmutableString, shape: Tree| -> Tree {
-            named
-                .lock()
-                .unwrap()
-                .push((name.to_string(), shape.clone()));
-            shape
+        move |name: rhai::ImmutableString, shape: Tree| -> Result<Tree, Box<rhai::EvalAltResult>> {
+            name_feature(&named, &name, shape.clone())?;
+            Ok(shape)
         },
     );
     // Fidget's `square` of any number, and `sqrt`, `sin` and the like of a whole number,
     // gave a field, so a script comparing the result (`if sqrt(square(dx) + square(dy)) <
     // r`) failed with "cannot compare Tree types" (fourth live run, Haiku). Numbers in,
     // numbers out.
-    engine.register_fn("square", |v: f64| v * v);
-    engine.register_fn("square", |v: i64| (v as f64) * (v as f64));
-    type Unary = fn(f64) -> f64;
-    let whole: [(&str, Unary); 12] = [
-        ("sqrt", f64::sqrt),
-        ("sin", f64::sin),
-        ("cos", f64::cos),
-        ("tan", f64::tan),
-        ("asin", f64::asin),
-        ("acos", f64::acos),
-        ("atan", f64::atan),
-        ("exp", f64::exp),
-        ("ln", f64::ln),
-        ("floor", f64::floor),
-        ("ceil", f64::ceil),
-        ("round", f64::round),
-    ];
-    for (name, f) in whole {
-        engine.register_fn(name, move |v: i64| f(v as f64));
-    }
+    register_number_maths(&mut engine);
     let ast = engine.compile(PRELUDE).expect("the prelude compiles");
     let module = rhai::Module::eval_ast_as_new(rhai::Scope::new(), &ast, &engine)
         .expect("the prelude evaluates");
@@ -405,6 +447,32 @@ mod tests {
         assert!(d.is_ok(), "{:?}", d.err());
         let d = Design::build("let s = []; for i in 0..13 { s.push(sphere(1)); } union(s)");
         assert!(d.is_ok());
+    }
+
+    #[test]
+    fn endless_loops_are_stopped() {
+        let e = Design::build_within("loop {}", Duration::from_millis(50))
+            .err()
+            .unwrap();
+        assert!(e.to_string().contains("is a loop endless?"), "{e}");
+    }
+
+    #[test]
+    fn a_feature_name_is_used_once() {
+        let e = Design::build(
+            "union(feature(\"pin\", sphere(1)), feature(\"pin\", cuboid([0, 0, 0], [2, 2, 2])))",
+        )
+        .err()
+        .unwrap();
+        assert!(matches!(e, BuildError::Script(_)), "{e}");
+        assert!(e.to_string().contains("two features named \"pin\""), "{e}");
+        assert!(e.to_string().contains("union"), "{e}");
+        // Names made in a loop count too.
+        let e = Design::build("for i in 0..2 { feature(\"pin\", sphere(1)); } sphere(1)")
+            .err()
+            .unwrap();
+        assert!(e.to_string().contains("two features named \"pin\""), "{e}");
+        Design::build("for i in 0..2 { feature(\"pin_\" + i, sphere(1)); } sphere(1)").unwrap();
     }
 
     #[test]

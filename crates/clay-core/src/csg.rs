@@ -12,9 +12,12 @@
 //! Units are millimetres; angles degrees.
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use rhai::{Array, Dynamic, Engine, EvalAltResult, Map};
 use serde::Serialize;
+
+use crate::design::{self, SCRIPT_TIME_LIMIT};
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -186,9 +189,17 @@ fn shape(v: &Dynamic) -> Csg {
 /// Record a design's construction. Errors mean the script uses something this engine
 /// doesn't know; the field engine is the authority on whether a script is valid.
 pub fn record(script: &str) -> Result<Construction, String> {
+    record_within(script, SCRIPT_TIME_LIMIT)
+}
+
+/// `record` with its own time limit, so tests needn't wait for the real one.
+fn record_within(script: &str, limit: Duration) -> Result<Construction, String> {
     let named: Arc<Mutex<Vec<(String, Csg)>>> = Arc::default();
-    let engine = engine(named.clone());
-    let value: Dynamic = engine.eval(script).map_err(|e| e.to_string())?;
+    let engine = engine(named.clone(), limit);
+    let value: Dynamic = engine.eval(script).map_err(|e| match *e {
+        EvalAltResult::ErrorTerminated(_, pos) => design::time_limit_message(limit, pos),
+        e => e.to_string(),
+    })?;
     let features = named.lock().unwrap().clone();
     Ok(Construction {
         part: shape(&value),
@@ -196,15 +207,23 @@ pub fn record(script: &str) -> Result<Construction, String> {
     })
 }
 
-fn engine(named: Arc<Mutex<Vec<(String, Csg)>>>) -> Engine {
+fn engine(named: Arc<Mutex<Vec<(String, Csg)>>>, limit: Duration) -> Engine {
     let mut e = Engine::new();
     e.set_max_expr_depths(0, 0);
+    design::limit_time(&mut e, limit);
     e.register_type_with_name::<Csg>("Shape");
-    // x, y and z are fields, visible everywhere (inside `fn`s too, as in the field engine).
+    // x, y and z are fields and PI and the like numbers, visible everywhere (inside `fn`s
+    // too) unless the script has its own variable of that name, as in the field engine.
     // Rhai marks `on_var` deprecated only to say it may change ("volatile").
     #[allow(deprecated)]
-    e.on_var(|name, _, _| {
-        Ok(matches!(name, "x" | "y" | "z").then(|| Dynamic::from(Csg::implicit("x, y, z"))))
+    e.on_var(|name, _, ctx| {
+        if ctx.scope().contains(name) {
+            return Ok(None);
+        }
+        Ok(match name {
+            "x" | "y" | "z" => Some(Dynamic::from(Csg::implicit("x, y, z"))),
+            _ => fidget::rhai::constants::get_constant(name).map(Dynamic::from),
+        })
     });
     // Plain shapes.
     e.register_fn("cuboid", |lo: Dynamic, hi: Dynamic| -> R<Csg> {
@@ -312,6 +331,31 @@ fn engine(named: Arc<Mutex<Vec<(String, Csg)>>>) -> Engine {
                     }
                 },
             );
+            e.register_fn(
+                $name,
+                |a: Dynamic,
+                 b: Dynamic,
+                 c: Dynamic,
+                 d: Dynamic,
+                 f: Dynamic,
+                 g: Dynamic,
+                 h: Dynamic| Csg::$variant {
+                    of: many(&[&a, &b, &c, &d, &f, &g, &h]),
+                },
+            );
+            e.register_fn(
+                $name,
+                |a: Dynamic,
+                 b: Dynamic,
+                 c: Dynamic,
+                 d: Dynamic,
+                 f: Dynamic,
+                 g: Dynamic,
+                 h: Dynamic,
+                 i: Dynamic| Csg::$variant {
+                    of: many(&[&a, &b, &c, &d, &f, &g, &h, &i]),
+                },
+            );
         };
     }
     nary!("union", Union);
@@ -366,16 +410,24 @@ fn engine(named: Arc<Mutex<Vec<(String, Csg)>>>) -> Engine {
         });
     }
     // Naming.
-    e.register_fn("feature", move |name: rhai::ImmutableString, s: Dynamic| {
-        let c = shape(&s);
-        named.lock().unwrap().push((name.to_string(), c.clone()));
-        Dynamic::from(c)
-    });
+    e.register_fn(
+        "feature",
+        move |name: rhai::ImmutableString, s: Dynamic| -> R<Csg> {
+            let c = shape(&s);
+            design::name_feature(&named, &name, c.clone())?;
+            Ok(c)
+        },
+    );
     // Only fields: lattices, skins, offsets, blends and everything 2D.
     e.register_fn("gyroid", |_: Dynamic, _: Dynamic| Csg::implicit("gyroid"));
+    e.register_fn(
+        "gyroid_graded",
+        |_: Dynamic, _: Dynamic, _: Dynamic, _: Dynamic| Csg::implicit("gyroid_graded"),
+    );
     e.register_fn("schwarz_p", |_: Dynamic, _: Dynamic| {
         Csg::implicit("schwarz_p")
     });
+    e.register_fn("sampled", |_: Dynamic, _: Dynamic| Csg::implicit("sampled"));
     e.register_fn("infill", |s: Dynamic, _: Dynamic, _: Dynamic| {
         Csg::Implicit {
             what: "infill".into(),
@@ -408,11 +460,14 @@ fn engine(named: Arc<Mutex<Vec<(String, Csg)>>>) -> Engine {
         e.register_fn(op, move |_: i64, _: Csg| Csg::implicit("field"));
     }
     e.register_fn("-", |_: Csg| Csg::implicit("field"));
-    for f in ["abs", "sqrt", "square", "sin", "cos", "tan", "exp", "ln"] {
-        e.register_fn(f, move |_: Csg| Csg::implicit("field"));
+    // Of anything but a number (Rhai prefers the versions for numbers): a shape, or an array
+    // of them, as in Fidget.
+    for f in [
+        "abs", "sqrt", "square", "sin", "cos", "tan", "asin", "acos", "atan", "exp", "ln", "floor",
+        "ceil", "round",
+    ] {
+        e.register_fn(f, |_: Dynamic| Csg::implicit("field"));
     }
-    e.register_fn("square", |v: f64| v * v);
-    e.register_fn("square", |v: i64| (v as f64) * (v as f64));
     for f in ["min", "max"] {
         e.register_fn(f, move |_: Csg, _: Csg| Csg::implicit("field"));
         e.register_fn(f, move |_: Csg, _: f64| Csg::implicit("field"));
@@ -420,7 +475,7 @@ fn engine(named: Arc<Mutex<Vec<(String, Csg)>>>) -> Engine {
         e.register_fn(f, move |_: Csg, _: i64| Csg::implicit("field"));
         e.register_fn(f, move |_: i64, _: Csg| Csg::implicit("field"));
     }
-    e.register_fn("sqrt", |v: i64| (v as f64).sqrt());
+    design::register_number_maths(&mut e);
     e.register_fn("min", |a: f64, b: i64| a.min(b as f64));
     e.register_fn("min", |a: i64, b: f64| (a as f64).min(b));
     e.register_fn("max", |a: f64, b: i64| a.max(b as f64));
@@ -433,8 +488,6 @@ fn engine(named: Arc<Mutex<Vec<(String, Csg)>>>) -> Engine {
     e.register_fn("abs", |a: i64| a.abs());
     e.register_fn("sin", |a: f64| a.sin());
     e.register_fn("cos", |a: f64| a.cos());
-    e.register_fn("sin", |a: i64| (a as f64).sin());
-    e.register_fn("cos", |a: i64| (a as f64).cos());
     e.register_fn("sqrt", |a: f64| a.sqrt());
     e.register_fn("type_of", |v: Dynamic| v.type_name().to_string());
     e
@@ -485,6 +538,142 @@ mod tests {
         assert!(c.features[0].1.is_exact());
         let f = record("sqrt(x * x + y * y) - 5").unwrap();
         assert!(!f.part.is_exact());
+    }
+
+    #[test]
+    fn endless_loops_are_stopped() {
+        for script in ["loop {}", "fn f() { while true { let a = 1; } } f()"] {
+            let e = record_within(script, Duration::from_millis(50)).unwrap_err();
+            assert!(e.contains("is a loop endless?"), "{script}: {e}");
+        }
+    }
+
+    #[test]
+    fn a_graded_lattice_records_as_implicit() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../experiments/lattice/results/graded.rhai");
+        let c = record(&std::fs::read_to_string(path).unwrap()).unwrap();
+        assert!(!c.part.is_exact());
+        assert!(c.to_json().contains("gyroid_graded"));
+    }
+
+    #[test]
+    fn maths_on_whole_numbers_gives_numbers() {
+        let c = record(
+            "let r = square(2) + sqrt(4) + sin(1) + cos(1) + tan(1) + asin(1) + acos(1) + atan(1)
+                 + exp(1) + ln(2) + floor(3) + ceil(3) + round(3);
+             if r > 1 { sphere(r) } else { sphere(1) }",
+        )
+        .unwrap();
+        let one = 1.0_f64;
+        let want = 4.0
+            + 2.0
+            + one.sin()
+            + one.cos()
+            + one.tan()
+            + one.asin()
+            + one.acos()
+            + one.atan()
+            + one.exp()
+            + 2.0_f64.ln()
+            + 9.0;
+        match c.part {
+            Csg::Sphere { radius, .. } => assert!((radius - want).abs() < 1e-9, "{radius}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn maths_on_shapes_gives_fields() {
+        for f in [
+            "abs", "sqrt", "square", "sin", "cos", "tan", "asin", "acos", "atan", "exp", "ln",
+            "floor", "ceil", "round",
+        ] {
+            for arg in ["sphere(5)", "x", "[sphere(5), sphere(2)]"] {
+                let script = format!("{f}({arg})");
+                let c = record(&script).unwrap_or_else(|e| panic!("{script}: {e}"));
+                assert_eq!(c.part, Csg::implicit("field"), "{script}");
+            }
+        }
+    }
+
+    #[test]
+    fn booleans_take_two_to_eight_shapes() {
+        for n in 2..=8 {
+            let args = vec!["sphere(1)"; n].join(", ");
+            match record(&format!("union({args})")).unwrap().part {
+                Csg::Union { of } => assert_eq!(of.len(), n),
+                other => panic!("{other:?}"),
+            }
+            match record(&format!("intersection({args})")).unwrap().part {
+                Csg::Intersection { of } => assert_eq!(of.len(), n),
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_feature_name_is_used_once() {
+        let e =
+            record("union(feature(\"pin\", sphere(1)), feature(\"pin\", sphere(2)))").unwrap_err();
+        assert!(e.contains("two features named \"pin\""), "{e}");
+        assert!(e.contains("union"), "{e}");
+    }
+
+    #[test]
+    fn constants_and_the_scripts_own_x_are_numbers() {
+        let c = record("fn at(x) { hole([x, 0], 2 * PI, 0, 1) } at(3)").unwrap();
+        assert_eq!(
+            c.part,
+            Csg::Cylinder {
+                center: [3.0, 0.0],
+                radius: std::f64::consts::PI,
+                z0: 0.0,
+                z1: 1.0
+            }
+        );
+    }
+
+    #[test]
+    fn every_prelude_function_records() {
+        // The recording engine has its own version of each prelude function. When this
+        // fails for a new one, register it in `engine` above and add a call here.
+        let calls: [(&str, &[&str]); 13] = [
+            ("cylinder", &["[0, 0]", "3", "0", "5"]),
+            ("hole", &["[0, 0]", "3", "0", "5"]),
+            ("cuboid", &["[0, 0, 0]", "[1, 2, 3]"]),
+            ("rounded_box", &["[0, 0, 0]", "[9, 9, 9]", "1"]),
+            ("strut", &["[0, 0, 0]", "[5, 5, 5]", "1"]),
+            ("gyroid", &["8", "0.8"]),
+            ("gyroid_graded", &["8", "0.5", "1.5", "x / 20"]),
+            ("sampled", &["[[0, 0, 0, 0.5], [9, 0, 0, 1]]", "5"]),
+            ("schwarz_p", &["8", "0.8"]),
+            ("scale", &["sphere(5)", "2"]),
+            ("shell", &["sphere(5)", "1"]),
+            ("offset", &["sphere(5)", "1"]),
+            ("infill", &["sphere(20)", "gyroid(8, 0.8)", "1"]),
+        ];
+        let prelude = fidget::rhai::engine().compile(crate::PRELUDE).unwrap();
+        for f in prelude.iter_functions() {
+            if matches!(f.access, rhai::FnAccess::Private) {
+                continue;
+            }
+            assert!(
+                calls
+                    .iter()
+                    .any(|(name, args)| *name == f.name && args.len() == f.params.len()),
+                "no call here for the prelude's {f}"
+            );
+        }
+        for (name, args) in calls {
+            let script = format!("{name}({})", args.join(", "));
+            // The call is one the field engine runs (a lattice alone is then refused as
+            // unbounded, which doesn't matter here).
+            if let Err(e @ crate::BuildError::Script(_)) = crate::Design::build(&script) {
+                panic!("{script}: {e}");
+            }
+            record(&script).unwrap_or_else(|e| panic!("{script}: {e}"));
+        }
     }
 
     #[test]

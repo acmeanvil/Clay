@@ -76,7 +76,7 @@ stretched axes (never thinner): build to size where wall thickness matters. `PI`
 `feature("name", shape)` returns `shape` unchanged and records it, so `measure` reports its
 exact bounds, center and size. Name each thing you'll need to check on its own, for example
 each bolt hole: `let h1 = feature("hole_1", hole([15, 17], 6.6, -1, 7));`. A feature that
-is a union of several holes is measured as one block.
+is a union of several holes is measured as one block. Each name can be used only once.
 
 ## Example
 
