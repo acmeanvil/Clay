@@ -1,0 +1,6 @@
+{"case": "beam", "along": 6, "across": 2, "wall_mm": 1.0, "shift_mm": 0.0, "mesh_mm": 0.5, "tetrahedra": 578848, "volume": 8985.7, "k_N_per_mm": 889.4086, "solver": "PARDISO", "solve_s": 154.7}
+{"case": "beam", "along": 6, "across": 2, "wall_mm": 1.5, "shift_mm": 0.0, "mesh_mm": 0.5, "tetrahedra": 727925, "volume": 12737.0, "k_N_per_mm": 1785.11, "solver": "PARDISO", "solve_s": 329.7}
+{"case": "beam", "along": 6, "across": 2, "wall_mm": 2.0, "shift_mm": 0.0, "mesh_mm": 0.5, "tetrahedra": 865730, "volume": 16612.3, "k_N_per_mm": 3131.609, "solver": "PARDISO", "solve_s": 715.5}
+{"case": "beam", "along": 6, "across": 2, "wall_mm": 1.5, "shift_mm": 2.5, "mesh_mm": 0.5, "tetrahedra": 727894, "volume": 12737.2, "k_N_per_mm": 1862.142, "solver": "PARDISO", "solve_s": 326.6}
+{"case": "beam", "along": 3, "across": 2, "wall_mm": 1.5, "shift_mm": 0.0, "mesh_mm": 0.5, "tetrahedra": 402545, "volume": 7182.1, "k_N_per_mm": 11815.789999999999, "solver": "PARDISO", "solve_s": 155.1}
+{"case": "beam", "along": 3, "across": 2, "wall_mm": 1.5, "shift_mm": 0.0, "mesh_mm": 0.4, "tetrahedra": 751888, "volume": 7160.8, "k_N_per_mm": 11712.34, "solver": "PARDISO", "solve_s": 558.1}
