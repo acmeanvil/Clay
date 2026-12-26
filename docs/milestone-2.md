@@ -44,9 +44,8 @@ digit and it reads 5–10% stiff (N/mm; time, and peak memory where measured):
 | 2.0 mm | 3,131.61 (716 s) | 3,131.61 (171 s, 35.6 GB) | 3,278.98 (+4.7%; 725 s, 4.8 GB) |
 
 These rows are in `beams.jsonl` and `solver_check.jsonl` under
-`experiments/lattice/results/m2b-wsl/`, which is not committed yet (it is on the WSL
-workstation only). `run_m2.sh` now uses PARDISO, and Code_Aster's gcpc-sp where PARDISO
-runs out of memory.
+`experiments/lattice/results/m2b-wsl/`. `run_m2.sh` now uses PARDISO, and Code_Aster's
+gcpc-sp where PARDISO runs out of memory.
 
 Route B runs in Puzzle itself ([`homogenised.py`](../experiments/lattice/homogenised.py)):
 OCC boxes, Puzzle's mesher and CalculiX adapter, isotropic or (for a gyroid) cubic

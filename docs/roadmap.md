@@ -6,26 +6,32 @@ Where each step toward the README's vision stands. Order agreed 2026-11-25.
 | --- | --- |
 | 1. Close milestone 1 | **Done** ([milestone 1](milestone-1.md), tag `v0.1.0`) |
 | 2. Milestone 2: Clay to Puzzle | **First results** ([milestone 2](milestone-2.md)): real and homogenised lattices simulated, the stress-graded loop closed |
-| 3. Exact B-rep (Open CASCADE) | **First version**: each named feature's construction recorded (`clay_core::record`, [`csg.rs`](../crates/clay-core/src/csg.rs)) and built as exact solids in a named STEP file ([`experiments/brep/brep.py`](../experiments/brep/brep.py), with OCP) |
+| 3. Exact B-rep (Open CASCADE) | **First version**: named features built as exact solids in STEP with named faces ([`experiments/brep/`](../experiments/brep/), with OCP), packaged, solved in Puzzle and swept for thickness ([bracket slice](bracket-slice.md)) |
 | 4. Fields from simulation into the design | **First version**: `sampled(points, radius)` and `gyroid_graded(...)` in the language; used in milestone 2's loop |
 | 5. UI | **First version**: [`clay-view`](../crates/clay-view/src/main.rs), a viewer that re-renders a script when it's saved |
 
 ## Step 3: exact geometry
 
-A design script is run a second time with an engine whose shapes record themselves, so
-`hole(...)` becomes a cylinder with that axis and radius, `union(...)` a union, and lattices
-or arithmetic on x, y, z become opaque "implicit" nodes that keep the exact envelope where
-there is one (`infill`'s part). Exact trees become Open CASCADE solids: the bracket task's
-envelope comes out within 0.01% of Clay's measured volume, its holes exactly πr²h.
+A design script is run a second time with an engine whose shapes record themselves
+(`clay_core::record`, [`csg.rs`](../crates/clay-core/src/csg.rs)), so `hole(...)` becomes a
+cylinder with that axis and radius, `union(...)` a union, and lattices or arithmetic on x, y,
+z become opaque "implicit" nodes that keep the exact envelope where there is one (`infill`'s
+part). Exact trees become Open CASCADE solids: the bracket task's envelope comes out within
+0.01% of Clay's measured volume, its holes exactly πr²h.
 
 ```sh
 cargo run --release -p clay-core --example export -- part.rhai part.json
 cd ../Puzzle && pixi run --frozen -e dev python ../Clay/experiments/brep/brep.py part.json part.step
 ```
 
-Next: stable face names (each primitive's faces named, `hole_1/wall`), STEP from the MCP
-`export` tool, the hybrid file (STEP for the exact envelope and features, 3MF for the
-lattice), and Open CASCADE in Rust rather than through Python.
+Faces have stable names from the features around them (`hole_1/wall`,
+[`names.py`](../experiments/brep/names.py)). A part that is exact all through can be written
+as a design package, which a loader of Clay's takes into Puzzle, and a sweep over one of the
+script's parameters picks the lightest bracket ([bracket slice](bracket-slice.md)).
+
+Still open: STEP from the MCP `export` tool (it writes STL and 3MF only), the hybrid file
+(STEP for the exact envelope and features, 3MF for the lattice), and Open CASCADE in Rust
+(decided: the Python route first, a Rust bridge later).
 
 ## Step 4: fields into the design
 
@@ -43,3 +49,17 @@ whenever the file is saved (so a person can watch an agent work), turns by dragg
 coarse image while dragging), cuts sections, and measures. It uses Clay's own CPU renderer,
 the images agents see. Next: a GPU viewport (the README plans one), editing in the window,
 and showing measurements on the model (thin walls, overhangs).
+
+## What comes next
+
+In this order:
+
+1. **A realistic bracket:** two-screw mounting, and a stress check with a safety factor
+   ([plan](bracket-realistic.md)).
+2. **An agent-driven design loop.**
+
+Then, later:
+
+3. Graded lattices rerun with PARDISO.
+4. A bolted assembly.
+5. A PCB enclosure.

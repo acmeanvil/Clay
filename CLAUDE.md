@@ -4,9 +4,10 @@ AI-assisted CAD combining implicit (field-based) and explicit (B-rep) geometry, 
 simulation through Puzzle. Milestone 1 (an MCP server over an implicit engine, Fidget, and test design tasks that
 score whether an agent can design parts with it) is done: `docs/milestone-1.md`, tag
 `v0.1.0`. Now **milestone 2**, Clay to Puzzle: lattices simulated, homogenised and graded
-by stress (`experiments/lattice`). First steps toward exact B-rep (`experiments/brep`) and a
-viewer (`clay-view`) exist too. `README.md` has the vision; `docs/research/` has the
-reasoning behind it.
+by stress (`experiments/lattice`). Exact B-rep has a first end-to-end slice, from a script
+through STEP with named faces to a thickness sweep solved in Puzzle (`experiments/brep`,
+`experiments/bracket`, `docs/bracket-slice.md`), and a viewer (`clay-view`) exists too.
+`README.md` has the vision; `docs/research/` has the reasoning behind it.
 
 ## Layout
 
@@ -19,7 +20,8 @@ reasoning behind it.
 | `crates/clay-tasks` | task definitions and the `clay-check` binary |
 | `crates/clay-view` | a desktop viewer: re-renders a design script whenever it's saved |
 | `experiments/lattice` | milestone 2: lattices simulated with CalculiX and Puzzle (route A real lattice, route B homogenised, the stress-graded loop) |
-| `experiments/brep` | exact B-rep (STEP) from a design's construction, with Open CASCADE (OCP, in Puzzle's environment) |
+| `experiments/brep` | exact B-rep (STEP) from a design's construction, with Open CASCADE (OCP, in Puzzle's environment); face names and design packages |
+| `experiments/bracket` | the bracket slice: a design package loaded into Puzzle and solved, and the thickness sweep |
 | `tasks/` | test design tasks: `<id>.toml`, `solutions/`, `right/`, `wrong/` (see `tasks/README.md`) |
 | `examples/` | example design scripts |
 | `docs/research/` | research notes and decisions (e.g. `voxel-backend.md`) |
