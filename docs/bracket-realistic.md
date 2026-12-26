@@ -1,10 +1,36 @@
 # A bracket held by its screws, with a stress check
 
-A design note, written from reading code. Nothing here has been run.
+A design note, written from reading code before any of it was run. **It has since been built
+and run:** the current model and results are in [the bracket slice](bracket-slice.md), and
+[predictions and results](#predictions-and-results) compares the two. The rest of this note
+is as written beforehand, so "today" in it means the earlier sweep.
 
-Today's sweep (`experiments/bracket/sweep.py`) picks 7 mm: 74.5 g and 0.494 mm against a
-0.5 mm limit. It holds the whole back face rigidly and does not check stress. This note
+That earlier sweep (`experiments/bracket/sweep.py`) picked 7 mm: 74.5 g and 0.494 mm against
+a 0.5 mm limit. It held the whole back face rigidly and did not check stress. This note
 says how to fix both.
+
+## Predictions and results
+
+| Predicted here | Found |
+| --- | --- |
+| Deflection at 7 mm: 0.76 to 0.82 mm | 0.611 mm: the hand estimate was too high |
+| 7 mm fails | confirmed |
+| Winner: 8 to 8.5 mm, 85 to 90 g | 7.5 mm, 79.7 g |
+| Deflection governs, not stress | confirmed |
+| Screw tension 178 to 444 N per screw | inside that range from 6 mm up, but 446 N at 5 mm and 501 N at 4 mm are above it |
+| These loads hardly depend on thickness | **did not hold:** tension falls from 501 N at 4 mm to 280 N at 10 mm |
+| Screw shear 100 N | confirmed (100 to 101 N) |
+| Preload makes the deflection lower | confirmed, by about 1% |
+| About 15 to 40 minutes | 21 minutes, though with coarser final meshes (1.4 and 1.0 mm) than assumed here (1 and 0.7 mm) |
+
+A likely reason for the tension, not checked: a thinner flange bends more, so where the wall
+pushes, and with it the screws' lever arm, changes with thickness.
+
+Some things were built differently from what is proposed below: the wall's stiffness is
+1e13 N/m³, not 1e14; the screw forces come from the reactions on the hole walls, not from
+Puzzle's `fastener` field; and the net section's moment comes from the screw and wall forces,
+not from `section_force`. [`load.py`](../experiments/bracket/load.py) and
+[`sweep.py`](../experiments/bracket/sweep.py) say why.
 
 **In short**
 
@@ -334,6 +360,8 @@ to option C.
    reproducible.
 
 ## Not confirmed
+
+When this note was written:
 
 - That any of this converges, or how long it takes. No command was run.
 - That bolts to ground and a compression-only support work together. Each is supported and

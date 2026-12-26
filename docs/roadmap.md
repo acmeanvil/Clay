@@ -6,7 +6,7 @@ Where each step toward the README's vision stands. Order agreed 2026-11-25.
 | --- | --- |
 | 1. Close milestone 1 | **Done** ([milestone 1](milestone-1.md), tag `v0.1.0`) |
 | 2. Milestone 2: Clay to Puzzle | **First results** ([milestone 2](milestone-2.md)): real and homogenised lattices simulated, the stress-graded loop closed |
-| 3. Exact B-rep (Open CASCADE) | **First version**: named features built as exact solids in STEP with named faces ([`experiments/brep/`](../experiments/brep/), with OCP), packaged, solved in Puzzle and swept for thickness ([bracket slice](bracket-slice.md)) |
+| 3. Exact B-rep (Open CASCADE) | **First version**: named features built as exact solids in STEP with named faces ([`experiments/brep/`](../experiments/brep/), with OCP), packaged, solved in Puzzle and swept for thickness within deflection and stress limits ([bracket slice](bracket-slice.md)) |
 | 4. Fields from simulation into the design | **First version**: `sampled(points, radius)` and `gyroid_graded(...)` in the language; used in milestone 2's loop |
 | 5. UI | **First version**: [`clay-view`](../crates/clay-view/src/main.rs), a viewer that re-renders a script when it's saved |
 
@@ -52,14 +52,16 @@ and showing measurements on the model (thin walls, overhangs).
 
 ## What comes next
 
-In this order:
+**Done: a realistic bracket,** with two-screw mounting against a push-only wall and a stress
+check with a safety factor. The sweep picks 7.5 mm, with deflection deciding
+([results and limits](bracket-slice.md), [design note](bracket-realistic.md)).
 
-1. **A realistic bracket:** two-screw mounting, and a stress check with a safety factor
-   ([plan](bracket-realistic.md)).
-2. **An agent-driven design loop.**
+Next, in this order:
+
+1. **An agent-driven design loop.**
 
 Then, later:
 
-3. Graded lattices rerun with PARDISO.
-4. A bolted assembly.
-5. A PCB enclosure.
+2. Graded lattices rerun with PARDISO.
+3. A bolted assembly.
+4. A PCB enclosure.

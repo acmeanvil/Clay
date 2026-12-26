@@ -2,32 +2,48 @@
 
 One part taken all the way through: a Clay script, an exact STEP file with named faces in a
 design package, a solve in [Puzzle](research/puzzle-simulation-foundation.md) with CalculiX,
-and a thickness sweep that picks the lightest bracket that is stiff enough. The next step is
-planned in [a realistic bracket](bracket-realistic.md).
+and a thickness sweep that picks the lightest bracket that is stiff and strong enough, held
+by its two screws against a wall. The reasoning behind that model is in
+[a realistic bracket](bracket-realistic.md).
 
 ## The files
 
 | File | What it does |
 | --- | --- |
-| [`examples/l_bracket.rhai`](../examples/l_bracket.rhai) | the bracket, with its thickness as the parameter `t` and its faces in named features |
+| [`examples/l_bracket.rhai`](../examples/l_bracket.rhai) | the bracket, with its thickness `t` and fillet radius `r` as parameters and its faces in named features |
 | [`package.rs`](../crates/clay-core/examples/package.rs) | clay-core's `package` example: writes the script, its construction and Clay's measured volume |
 | [`brep.py`](../experiments/brep/brep.py) | exact solids from a construction, and the STEP writer (OCP) |
 | [`names.py`](../experiments/brep/names.py) | builds the same solid, keeping each named feature's faces (`hole_1/wall`) |
 | [`package.py`](../experiments/brep/package.py) | completes the package: STEP, `names.json`, `design.json` |
 | [`load.py`](../experiments/bracket/load.py) | loads a package into Puzzle, finds its faces by name, solves |
 | [`sweep.py`](../experiments/bracket/sweep.py) | chooses the thickness |
-| [`test_load.py`](../experiments/bracket/test_load.py), [`test_slice.py`](../experiments/bracket/test_slice.py) | tests of loading, choosing and one coarse solve |
+| [`test_load.py`](../experiments/bracket/test_load.py), [`test_slice.py`](../experiments/bracket/test_slice.py) | tests of loading, solving, choosing and the sweep |
 
 ## The problem
 
 - **Part:** an L bracket, 30 mm wide. A flange 60 mm tall sits against the wall (x = 0) and
-  an arm reaches 80 mm from the wall; both are `t` thick (3 to 12 mm, 8 by default).
+  an arm reaches 80 mm from the wall; both are `t` thick (3 to 12 mm, 8 by default). A
+  fillet of radius `r` (3 mm) rounds the inner corner between them.
 - **Holes:** two of 5.5 mm, for M5 screws, through the flange 45 mm up and 14 mm apart.
 - **Material:** aluminium 6061-T6.
-- **Support:** the flange's whole back face, `flange/-x`, is held.
+- **Screws:** two M5 steel screws, each a 5 mm beam from its hole's wall to a fixed point
+  `t` + 5 mm away. The sweep applies no preload.
+- **Wall:** behind the flange's back face, `flange/-x`. It is frictionless and can push but
+  not pull (1e13 N/m³).
 - **Load:** 200 N down, spread over the arm's end face, `arm/+x`, 80 mm from the wall.
-- **Goal:** the lowest mass with at most 0.5 mm deflection, judged as the largest downward
-  deflection on the loaded face.
+- **Goal:** the lowest mass with at most 0.5 mm deflection (the largest downward deflection
+  on the loaded face) **and** at most 120.5 MPa judged von Mises stress (yield 241 MPa over
+  a safety factor of 2, which can be changed).
+
+Stress is judged in three places:
+
+| Judged | What |
+| --- | --- |
+| Fillet | the largest on `fillet/round` |
+| Body | the largest anywhere more than 6 mm from each hole's axis and more than 1 mm from the wall |
+| Net section | a hand formula across the flange at the washers' edge: the bending moment from the screw and wall forces, over the width the holes leave, doubled for the holes |
+
+The peak stress anywhere is recorded but not judged.
 
 ## How to run it
 
@@ -53,63 +69,104 @@ winner, and 1 when there is none or a solve or check failed.
 | `--mesh` | 2 | the mesh size of the first two passes, in mm |
 | `--confirm FINE FINER` | 1 0.7 | the mesh sizes that check the winner |
 | `--limit` | 0.5 | the largest deflection allowed, in mm |
+| `--safety-factor` | 2 | on yield, for the stresses |
+| `--hold` | `screws` | `screws` and a wall that only pushes, or `rigid`: the whole back face held, **for debugging only** |
 | `--program` | built by cargo | Clay's `package` program |
 
-It solves every step of the range on the 2 mm mesh, refines between the thickest that bends
-too far and the thinnest that doesn't, then solves the lightest passing one again on the two
-finer meshes. That one wins if both are within the limit and differ by less than 2%.
+The fillet is meshed at half the mesh size. The sweep:
+
+1. solves every step of the range on the 2 mm mesh;
+2. refines wherever a thickness that passes meets one that fails;
+3. solves the lightest passing one again on the two finer meshes. It wins if it is within
+   every limit, deflection changes by less than 2% and each stress by less than 5% between
+   them, and the finer value plus that change is still within its limit. If it is over a
+   limit, the next 0.25 mm step up is tried; if it has not converged, the run stops;
+4. solves the winner once more with 6350 N preload in each screw, on the first of the finer
+   meshes, for information only.
 
 The tests run from the Clay folder, in Puzzle's environment, for example
 `python -m pytest experiments/bracket/test_slice.py`.
 
 ## Results
 
-On the 2 mm mesh:
+The full sweep, run with `--confirm 1.4 1.0` instead of the default, to save time. On the
+2 mm mesh, with 1 mm at the fillet:
 
-| Thickness (mm) | Mass (g) | Largest downward deflection (mm) |
-| --- | --- | --- |
-| 4 | 43.6 | 2.7624 |
-| 5 | 54.0 | 1.3907 |
-| 6 | 64.4 | 0.7924 |
-| 6.25 | 66.9 | 0.6987 |
-| 6.5 | 69.5 | 0.6185 |
-| 6.75 | 72.0 | 0.5501 |
-| **7** | **74.5** | **0.4916** |
-| 8 | 84.5 | 0.3241 |
-| 9 | 94.3 | 0.2241 |
-| 10 | 104.0 | 0.1608 |
+| Thickness (mm) | Mass (g) | Largest downward deflection (mm) | Highest judged stress (MPa) | Net section (MPa) | Tension per screw (N) | Within limits |
+| --- | --- | --- | --- | --- | --- | --- |
+| 4 | 43.7 | 3.4847 | 225.8 | 136.2 | 501 | no |
+| 5 | 54.2 | 1.7497 | 149.7 | 78.4 | 446 | no |
+| 6 | 64.5 | 0.9912 | 108.4 | 48.9 | 395 | no |
+| 7 | 74.7 | 0.6112 | 84.1 | 31.8 | 355 | no |
+| 7.25 | 77.2 | 0.5474 | 79.4 | 28.7 | 347 | no |
+| **7.5** | **79.7** | **0.4921** | **74.2** | **25.9** | **340** | **yes** |
+| 7.75 | 82.2 | 0.4439 | 70.0 | 23.4 | 333 | yes |
+| 8 | 84.7 | 0.4018 | 67.0 | 21.2 | 327 | yes |
+| 9 | 94.5 | 0.2778 | 55.0 | 14.2 | 303 | yes |
+| 10 | 104.2 | 0.2003 | 45.0 | 9.3 | 280 | yes |
 
-7 mm on the finer meshes:
+The highest judged stress is always at the fillet. Shear is 100 to 101 N per screw
+throughout. Deflection governs at every thickness.
 
-| Mesh (mm) | Elements | Deflection (mm) |
-| --- | --- | --- |
-| 1.0 | 130,483 | 0.4935 |
-| 0.7 | 376,772 | 0.4940 |
+7.5 mm on the finer meshes (fillet at half the size):
 
-The two differ by 0.10%. **Winner: 7 mm, 74.5 g, 0.494 mm.**
+| Mesh (mm) | Elements | Deflection (mm) | Fillet stress (MPa) | Time (s) |
+| --- | --- | --- | --- | --- |
+| 1.4 | 66,414 | 0.4921 | 75.0 | 77 |
+| 1.0 | 173,287 | 0.4921 | 75.2 | 382 |
+
+Between them deflection changes by 0.006% and stress by 0.22% (2% and 5% allowed).
+
+**Winner: 7.5 mm, 79.7 g, 0.492 mm, 75.2 MPa.** Each screw carries 338 N tension, 100 N
+shear and 805 N·mm bending. The wall pushes 675 N over about 270 mm², 234 N of it above the
+screws.
+
+### With preload
+
+For information, the winner with 6350 N preload in each screw (1.4 mm mesh, 350 s):
+
+| Deflection (mm) | Fillet stress (MPa) | Net section (MPa) | Tension per screw (N) |
+| --- | --- | --- | --- |
+| 0.4864 | 75.5 | 28.3 | 6345 |
+
+The highest stress anywhere is then 169 MPa, against the wall beside a screw hole. That is
+inside the zones that are not judged, and below yield.
 
 ### Checks
 
-- All 12 solves passed, and 10 of 10 named faces were found in each.
-- The STEP volume was within 0.0004% of Clay's measured volume (0.1% allowed).
-- The reaction balanced the load within 1.6e-9% (0.1% allowed).
-- The solver was PARDISO, a direct solver.
-- A separate check, an 80 × 30 × 8 mm cantilever under 200 N
-  ([`test_load.py`](../experiments/bracket/test_load.py)), gave 0.3767 mm against 0.3870 mm
-  from beam theory.
-- Test groups passed: `test_slice` 28, `test_load` 22, `test_names` 15, `test_brep` 4.
+- All 12 judged solves passed their checks, and 11 of 11 named faces were found in each.
+- The STEP volume was within 0.0032% of Clay's measured volume (0.1% allowed).
+- The screw and wall forces balanced the load within 0.0023% (0.1% allowed).
+- The solver was PARDISO, a direct solver, throughout.
+- Tests passed: `test_load` 47, `test_slice` 74. `test_names` and `test_brep` were not rerun
+  for this.
+- At 4 mm the whole load in one increment did not converge, and the code fell back to
+  smaller increments automatically (147 s in all).
+- A wall ten times stiffer (1e14 N/m³) changed the deflection at 7 mm by 0.8%.
 
-The whole sweep took 219 s on the Windows workstation, with CalculiX 2.23, Puzzle 0.0.1,
-OCP 8.0.1.1, gmsh 4.15.2 and Python 3.12.15. Puzzle had uncommitted local changes when this
-ran, so its commit alone doesn't reproduce the run.
+The whole sweep took 1261 s (21 minutes) on the Windows workstation, with CalculiX 2.23,
+Puzzle 0.0.1, OCP 8.0.1.1, gmsh 4.15.2 and Python 3.12.15. Clay was at commit `24950ad`
+plus the changes committed next as `51c9780`. Puzzle's checkout was at `bbfe982` with
+uncommitted changes, so its commit alone doesn't reproduce the run.
 
 ### Limits
 
-- **The margin is only about 1%.**
-- **The back face is held rigidly** instead of by two screws, so a real bracket bends more.
-- **Stress is not checked**, only deflection.
+- **The margin on deflection is only about 1.6%.**
+- **The wall is rigid, flat and frictionless,** and the wall anchors are not modelled.
+- **The load is steady:** there is no fatigue, shock or overload case.
+- **Stress right around the screws and against the wall is not judged from the model;** the
+  net-section formula stands in for it.
+- **The screws' own strength is not checked** by the sweep. (By hand, in the
+  [design note](bracket-realistic.md), the proof load is about 8.2 kN per screw.)
+- **The 0.7 mm mesh,** the sweep's default for the last check, was not run.
 
-So 7 mm is a result of this exercise, not a part to make.
+So 7.5 mm is a result of this exercise, not a finished part.
+
+## Earlier: rigid back
+
+The first sweep held the whole back face rigidly, had no fillet and judged deflection only.
+It picked 7 mm: 74.5 g and 0.494 mm. The script now has the fillet, so `--hold rigid` does
+not reproduce those figures.
 
 ## The package format
 
