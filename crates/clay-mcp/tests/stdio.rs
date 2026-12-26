@@ -174,6 +174,8 @@ fn build_render_measure_export() {
     assert!(!err, "{text}");
     let size = numbers_after(&text, "; size ");
     close(&size, &[60.0, 40.0, 40.0], 0.05, &text);
+    // Both holes were cut before the infill, so the part is open there.
+    assert_eq!(text.matches("in the part: open").count(), 2, "{text}");
     let hole = numbers_after(&text, "- hole_1: center ");
     close(&hole[..2], &[15.0, 17.0], 0.02, &text);
     let hole_size = numbers_after(&text[text.find("- hole_1").unwrap()..], ", size ");

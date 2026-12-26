@@ -38,6 +38,22 @@ decide pass or fail from the script the agent ends with.
   `crates/clay-tasks/src/lib.rs`).
   Without a `resolution`, a task is measured at a quarter of its minimum wall, as the guide
   tells agents to measure; `wall` allows 0.02 mm for measuring error.
+  A `feature` check's center and size are of the feature's own shape (for a hole, the
+  cylinder it is cut with), so on their own they pass even if the script never subtracts
+  the hole, or fills it again later. Add `cut = true` to require that the finished part is
+  open there (a hole through a lattice or lined by an infill's skin counts as open), or
+  `cut = false` to require that it is solid there (a boss). Without `cut` the check is as
+  before:
+
+  ```toml
+  [[checks]]
+  kind = "feature"
+  name = "bore"
+  center = [0, 0]
+  size = [6.4, 6.4]
+  tol = 0.05
+  cut = true
+  ```
 - `solutions/<task>.rhai`: a reference solution. The tests require it to pass, so every task
   is achievable.
 - `right/<task>__<variant>.rhai`: other correct designs. The tests require them to pass,

@@ -173,6 +173,87 @@ fn below(t: &mut String, word: &str, asked: Option<f32>, w: &clay_core::WallStat
     }
 }
 
+/// What is wrong with a mesh, in words, and what it means for printing or simulation.
+/// Nothing for a sound mesh in one piece whose repairs were small.
+fn mesh_warnings(
+    t: &mut String,
+    h: &clay_core::MeshHealth,
+    r: &clay_core::Repair,
+    cell: f32,
+    volume_matters: bool,
+) {
+    let n = |count: usize, one: &str, many: &str| {
+        format!("{count} {}", if count == 1 { one } else { many })
+    };
+    if h.open_edges > 0 {
+        t.push_str(&format!(
+            "WARNING: the mesh is not closed: {} with only one triangle (holes in the \
+             surface). Slicers may refuse it or fill it wrongly, it can't be meshed for \
+             simulation{}. Try a finer resolution, or thicken features thinner than a cell.\n",
+            n(h.open_edges, "edge", "edges"),
+            if volume_matters {
+                ", and the volume above is unreliable"
+            } else {
+                ""
+            }
+        ));
+    }
+    if h.crowded_edges > 0 {
+        t.push_str(&format!(
+            "WARNING: {} shared by more than two triangles: surfaces touch along a line \
+             there (a wall of no thickness, or two bodies meeting at an edge). Most slicers \
+             repair this, but a volume mesher for simulation may refuse it. Make the bodies \
+             overlap or separate them, or try another resolution.\n",
+            n(h.crowded_edges, "edge is", "edges are")
+        ));
+    }
+    if h.flipped_edges > 0 {
+        t.push_str(&format!(
+            "WARNING: neighbouring triangles face opposite ways along {}: slicers may \
+             read inside as outside there{}.\n",
+            n(h.flipped_edges, "edge", "edges"),
+            if volume_matters {
+                ", and the volume above is unreliable"
+            } else {
+                ""
+            }
+        ));
+    }
+    if h.signed_volume <= 0.0 && h.open_edges == 0 && h.flipped_edges == 0 {
+        t.push_str(
+            "WARNING: the mesh is inside out (its triangles face inward, so its volume is \
+             negative): slicers and solvers may treat the part as a hole.\n",
+        );
+    }
+    if h.pieces > 1 {
+        t.push_str(&format!(
+            "NOTE: the part is {} separate pieces. Unless that is intended, loose pieces \
+             fall away when printed and make a simulation fail (nothing holds them): \
+             join them, or check for crumbs where a lattice was clipped.\n",
+            h.pieces
+        ));
+    }
+    if r.remaining > 0 {
+        t.push_str(&format!(
+            "WARNING: {} still more than {:.3} mm off the true surface after repair \
+             (the mesher misplaced {}). Sizes and walls near sharp edges may be wrong: \
+             use a finer resolution.\n",
+            n(r.remaining, "mesh point is", "mesh points are"),
+            0.1 * cell,
+            r.moved
+        ));
+    } else if r.max_move > 2.0 * cell {
+        t.push_str(&format!(
+            "NOTE: the mesher misplaced {}; they were moved back onto the surface, the \
+             furthest by {:.2} mm ({:.1} cells). The surface near sharp edges may be \
+             slightly off: a finer resolution places them better.\n",
+            n(r.moved, "mesh point", "mesh points"),
+            r.max_move,
+            r.max_move / cell
+        ));
+    }
+}
+
 fn v3(p: [f32; 3]) -> String {
     format!("[{:.2}, {:.2}, {:.2}]", p[0], p[1], p[2])
 }
@@ -387,7 +468,9 @@ impl Clay {
             surface area, wall thickness (min, percentiles, and where it's thin; with \
             `min_wall`, how much is thinner than that), gaps between facing surfaces (with \
             `min_gap`, how much is narrower), overhangs that would need supports to print \
-            (Z up) and every named feature's bounds, center and size. Units mm.",
+            (Z up) and every named feature's bounds, center and size, with whether the \
+            part is open (cut) or solid there. Warns if the mesh isn't a closed solid or is \
+            in several pieces. Units mm.",
         annotations(read_only_hint = true)
     )]
     async fn measure(
@@ -431,6 +514,7 @@ impl Clay {
             m.volume,
             m.area
         );
+        mesh_warnings(&mut t, &m.health, &m.repair, m.resolution, true);
         match &m.wall {
             Some(w) => {
                 t.push_str(&format!(
@@ -487,10 +571,17 @@ impl Clay {
             ));
         }
         if !m.features.is_empty() {
-            t.push_str("features:\n");
+            t.push_str("features (each one's own shape, then what the finished part has there):\n");
             for f in &m.features {
+                let state = match f.state {
+                    clay_core::FeatureState::Partly => {
+                        format!("partly open ({:.0}% of it is cut)", f.open * 100.0)
+                    }
+                    s => s.describe().to_string(),
+                };
                 t.push_str(&format!(
-                    "- {}: center {}, size {}, bounds {} to {}, volume {:.1} mm³\n",
+                    "- {}: center {}, size {}, bounds {} to {}, volume {:.1} mm³; in the \
+                     part: {state}\n",
                     f.name,
                     v3(f.bounds.center()),
                     size3(f.bounds.size()),
@@ -505,7 +596,8 @@ impl Clay {
 
     #[tool(
         description = "Export a built design as a triangle mesh: .stl (binary) or .3mf, in mm. \
-            Writes the file (replacing one that exists) and reports its size and triangle count."
+            Writes the file (replacing one that exists) and reports its size and triangle \
+            count, with a warning if the mesh isn't a closed solid or is in several pieces."
     )]
     async fn export(
         &self,
@@ -534,13 +626,22 @@ impl Clay {
         })
         .await;
         match written {
-            Ok(Ok(e)) => ok(vec![ContentBlock::text(format!(
-                "Wrote {} ({} bytes, {} triangles, {:.3} mm resolution).",
-                path.display(),
-                e.bytes,
-                e.triangles,
-                e.resolution
-            ))]),
+            Ok(Ok(e)) => {
+                let mut t = format!(
+                    "Wrote {} ({} bytes, {} triangles, {:.3} mm resolution).",
+                    path.display(),
+                    e.bytes,
+                    e.triangles,
+                    e.resolution
+                );
+                let mut warnings = String::new();
+                mesh_warnings(&mut warnings, &e.health, &e.repair, e.resolution, false);
+                if !warnings.is_empty() {
+                    t.push('\n');
+                    t.push_str(warnings.trim_end());
+                }
+                ok(vec![ContentBlock::text(t)])
+            }
             Ok(Err(e)) | Err(e) => fail(format!("Export failed: {e}")),
         }
     }

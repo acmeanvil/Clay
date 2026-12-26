@@ -1,5 +1,6 @@
 //! Measuring a design: a mesh gives exact bounds, volume and area; rays cast inward from
-//! the surface give wall thickness; named features are measured on their own.
+//! the surface give wall thickness; named features are measured on their own, and the
+//! part's field is sampled around each to say what the finished part has there.
 
 use fidget::context::Tree;
 use fidget::eval::{BulkEvaluator, Function};
@@ -12,10 +13,37 @@ use nalgebra::{Matrix4, Vector3};
 use rayon::prelude::*;
 
 use crate::design::{Aabb, Design};
+use crate::health::{MeshHealth, mesh_health};
+
+/// A mesh, with what was done to it on the way.
+pub struct Meshed {
+    pub mesh: Mesh,
+    /// Mesh cell size, in mm.
+    pub cell: f32,
+    /// The vertices the mesher misplaced, and what became of them.
+    pub repair: Repair,
+}
+
+/// What [`mesh_checked`] did about vertices the mesher put off the surface.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Repair {
+    /// Vertices moved back onto the surface.
+    pub moved: usize,
+    /// The furthest any one was moved, in mm.
+    pub max_move: f32,
+    /// Vertices still off the surface afterwards by more than the repair's own
+    /// tolerance, a tenth of a cell.
+    pub remaining: usize,
+}
 
 /// Mesh a shape inside `bounds` with cells of `resolution` mm (the octree's depth is
 /// capped, so very large parts get coarser cells; see [`mesh_cell`]).
 pub fn mesh(tree: &Tree, bounds: &Aabb, resolution: f32) -> Result<(Mesh, f32), String> {
+    mesh_checked(tree, bounds, resolution).map(|m| (m.mesh, m.cell))
+}
+
+/// [`mesh`], also saying how many misplaced vertices were moved back to the surface.
+pub fn mesh_checked(tree: &Tree, bounds: &Aabb, resolution: f32) -> Result<Meshed, String> {
     let part_half = bounds.extent() / 2.0 * 1.02 + resolution;
     let depth = mesh_depth(part_half, resolution);
     let half = octree_half(part_half, resolution, depth);
@@ -37,9 +65,9 @@ pub fn mesh(tree: &Tree, bounds: &Aabb, resolution: f32) -> Result<(Mesh, f32), 
         .map_err(|_| "the shape has extra variables".to_string())?;
     let octree = Octree::build(&bound, &settings).ok_or("meshing was cancelled")?;
     let cell = mesh_cell(half, depth);
-    let mut m = octree.walk_dual();
-    repair_stray_vertices(&shape, &mut m, cell);
-    Ok((m, cell))
+    let mut mesh = octree.walk_dual();
+    let repair = repair_stray_vertices(&shape, &mut mesh, cell);
+    Ok(Meshed { mesh, cell, repair })
 }
 
 /// For each point, its estimated distance to the surface (the field over its gradient's
@@ -91,7 +119,10 @@ fn surface_offsets(tape: &GradTape, pts: &[Vector3<f32>]) -> Vec<(f32, Vector3<f
 /// Vertices off by more than a tenth of a cell are projected back with Newton steps;
 /// those off by more than two cells are first moved to the middle of their neighbours,
 /// since a Newton step from that far may land on another part of the surface.
-fn repair_stray_vertices(shape: &JitShape, mesh: &mut Mesh, cell: f32) {
+///
+/// Returns what it did, so that callers can say so: a vertex moved a long way, or one
+/// still off the surface after four rounds, means sizes near it may be wrong.
+fn repair_stray_vertices(shape: &JitShape, mesh: &mut Mesh, cell: f32) -> Repair {
     let tape = shape.ez_grad_slice_tape();
     let (near, far) = (0.1 * cell, 2.0 * cell);
     let probe = |pts: &[Vector3<f32>]| surface_offsets(&tape, pts);
@@ -105,8 +136,10 @@ fn repair_stray_vertices(shape: &JitShape, mesh: &mut Mesh, cell: f32) {
     };
     let mut stray = off(&mesh.vertices, (0..mesh.vertices.len()).collect());
     if stray.is_empty() {
-        return;
+        return Repair::default();
     }
+    let before: Vec<(usize, Vector3<f32>)> =
+        stray.iter().map(|&(i, _)| (i, mesh.vertices[i])).collect();
     let mut neighbours: Option<Vec<Vec<usize>>> = None;
     for _ in 0..4 {
         let mut pts: Vec<Vector3<f32>> = stray.iter().map(|&(i, _)| mesh.vertices[i]).collect();
@@ -146,6 +179,16 @@ fn repair_stray_vertices(shape: &JitShape, mesh: &mut Mesh, cell: f32) {
         if stray.is_empty() {
             break;
         }
+    }
+    let moves: Vec<f32> = before
+        .iter()
+        .map(|&(i, p)| (mesh.vertices[i] - p).norm())
+        .filter(|d| *d > 0.0)
+        .collect();
+    Repair {
+        moved: moves.len(),
+        max_move: moves.iter().copied().fold(0.0, f32::max),
+        remaining: stray.len(),
     }
 }
 
@@ -208,11 +251,46 @@ pub struct WallStats {
     pub below: Option<(f32, f32, Vec<[f32; 3]>)>,
 }
 
+/// What the finished part has where a named feature is. A feature's own shape is the
+/// tool (the cylinder a hole is cut with) or the added material (a boss), so its size
+/// says nothing about whether the part was cut there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FeatureState {
+    /// Empty, with the part's material around it: a hole or pocket that was cut. A hole
+    /// through a lattice, or lined by an infill's skin, is open.
+    Open,
+    /// Material: a hole that was never cut or was filled in again, or a feature that
+    /// adds material (a boss, a plate).
+    Solid,
+    /// Open in places and solid in others.
+    Partly,
+    /// No material in it or against it: the feature misses the part.
+    Apart,
+}
+
+impl FeatureState {
+    /// In a few words, for reports.
+    pub fn describe(&self) -> &'static str {
+        match self {
+            FeatureState::Open => "open (cut into the part)",
+            FeatureState::Solid => "solid (not cut, filled in, or added material)",
+            FeatureState::Partly => "partly open, partly solid",
+            FeatureState::Apart => "does not touch the part",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct FeatureStats {
     pub name: String,
+    /// Of the feature's own shape (the tool for a hole), not of what the part has there.
     pub bounds: Aabb,
     pub volume: f32,
+    /// What the finished part has there.
+    pub state: FeatureState,
+    /// Of the feature's surface that has the part's material on either side, the share
+    /// (0 to 1) that is a cut wall: empty inside the feature, material outside.
+    pub open: f32,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -230,6 +308,11 @@ pub struct Measurement {
     /// Surface facing down more steeply than an angle, which needs supports to print.
     pub overhang: Overhang,
     pub features: Vec<FeatureStats>,
+    /// Whether the mesh everything above was measured from is a sound solid, and in how
+    /// many pieces.
+    pub health: MeshHealth,
+    /// The vertices the mesher misplaced, and what became of them.
+    pub repair: Repair,
 }
 
 /// Exact bounds, volume (mm³) and area (mm²) of a mesh.
@@ -336,9 +419,15 @@ pub fn measure(
     overhang_angle: Option<f32>,
 ) -> Result<Measurement, String> {
     let resolution = resolution.unwrap_or_else(|| default_resolution(&design.bounds));
-    let (part, cell) = mesh(&design.tree, &design.bounds, resolution)?;
+    let Meshed {
+        mesh: part,
+        cell,
+        repair,
+    } = mesh_checked(&design.tree, &design.bounds, resolution)?;
     let (bounds, volume, area) =
         mesh_stats(&part).ok_or("the mesh is empty: the part is thinner than the resolution")?;
+    let health = mesh_health(&part);
+    health.refuse()?;
     let wall = wall_thickness(
         &design.shape(),
         &part,
@@ -363,6 +452,8 @@ pub fn measure(
         cell,
     );
     let mut features = Vec::new();
+    let part_shape = design.shape();
+    let part_tape = part_shape.ez_float_slice_tape();
     for f in &design.features {
         // A feature's bounds come from mesh vertices, which lie on the surface, so a
         // hundredth of its size is plenty: a 3.4 mm hole comes out within 0.001 mm. (At
@@ -371,10 +462,13 @@ pub fn measure(
         let (m, _) = mesh(&f.tree, &f.bounds, res)?;
         let (bounds, volume, _) = mesh_stats(&m)
             .ok_or_else(|| format!("feature \"{}\" is thinner than the resolution", f.name))?;
+        let (state, open) = feature_state(&part_tape, &JitShape::from(f.tree.clone()), &m, &bounds);
         features.push(FeatureStats {
             name: f.name.clone(),
             bounds,
             volume,
+            state,
+            open,
         });
     }
     Ok(Measurement {
@@ -387,11 +481,124 @@ pub fn measure(
         gap,
         overhang,
         features,
+        health,
+        repair,
     })
 }
 
 /// Mesh cells across a named feature's largest size.
 const FEATURE_CELLS: f32 = 100.0;
+
+/// Points on a feature's surface where the part is looked at on both sides.
+const STATE_SAMPLES: usize = 2000;
+/// Points per axis of the grid that looks for material inside a feature.
+const STATE_GRID: usize = 12;
+/// A feature is open when at least this share of its surface in the part is a cut wall
+/// and solid when no more than the rest is. Not 1 and 0: where a lattice sheet ends on
+/// an uncut tool's surface, a sample reads as a cut wall.
+const STATE_SHARE: f32 = 0.9;
+
+/// What the part has where a feature is, with the share of the feature's surface in the
+/// part that is a cut wall.
+///
+/// Each sample on the feature's surface is looked at just inside and just outside the
+/// feature. Material outside and none inside is a cut wall; material inside is not cut
+/// (or is added material, when there is none outside); none on either side is ignored,
+/// which is where a tool sticks out past the part or crosses another opening or a
+/// lattice's pores, so an uncut hole doesn't read as partly open for being longer than
+/// the part. A grid of points inside the feature then catches material that stands in
+/// an opening without touching its wall.
+fn feature_state(
+    part: &FloatTape,
+    feature: &JitShape,
+    mesh: &Mesh,
+    bounds: &Aabb,
+) -> (FeatureState, f32) {
+    let step = (bounds.extent() / 100.0).clamp(0.005, 0.05);
+    let on = surface_samples(mesh, STATE_SAMPLES);
+    let outward = normals(
+        &mut JitShape::new_grad_slice_eval(),
+        &feature.ez_grad_slice_tape(),
+        &on,
+    );
+    let (mut inner, mut outer) = (Vec::new(), Vec::new());
+    for (p, n) in on.iter().zip(outward) {
+        if let Some(n) = n {
+            inner.push(p - n * step);
+            outer.push(p + n * step);
+        }
+    }
+    let mut eval = JitShape::new_float_slice_eval();
+    let inner = field(&mut eval, part, &inner);
+    let outer = field(&mut eval, part, &outer);
+    let (mut cut, mut filled) = (0usize, 0usize);
+    for (i, o) in inner.iter().zip(&outer) {
+        if *i < 0.0 {
+            filled += 1;
+        } else if *o < 0.0 {
+            cut += 1;
+        }
+    }
+
+    let n = STATE_GRID;
+    let mut grid = Vec::with_capacity(n * n * n);
+    for i in 0..n {
+        for j in 0..n {
+            for k in 0..n {
+                let at = |a: usize, t: usize| {
+                    bounds.min[a] + bounds.size()[a] * (t as f32 + 0.5) / n as f32
+                };
+                grid.push(Vector3::new(at(0, i), at(1, j), at(2, k)));
+            }
+        }
+    }
+    let in_feature = field(&mut eval, &feature.ez_float_slice_tape(), &grid);
+    let within: Vec<Vector3<f32>> = grid
+        .into_iter()
+        .zip(in_feature)
+        .filter(|(_, f)| *f < -step)
+        .map(|(p, _)| p)
+        .collect();
+    let solid_within = field(&mut eval, part, &within)
+        .iter()
+        .filter(|f| **f < 0.0)
+        .count();
+
+    if cut + filled == 0 {
+        // Nothing at its surface: it misses the part, unless material floats inside it.
+        return if solid_within == 0 {
+            (FeatureState::Apart, 0.0)
+        } else {
+            (FeatureState::Solid, 0.0)
+        };
+    }
+    let open = cut as f32 / (cut + filled) as f32;
+    let plugged = solid_within as f32 > (1.0 - STATE_SHARE) * within.len() as f32;
+    let state = if open >= STATE_SHARE && !plugged {
+        FeatureState::Open
+    } else if open <= 1.0 - STATE_SHARE {
+        FeatureState::Solid
+    } else {
+        FeatureState::Partly
+    };
+    (state, open)
+}
+
+type FloatEval = ShapeBulkEval<<JitFunction as Function>::FloatSliceEval>;
+type FloatTape = ShapeTape<<<JitFunction as Function>::FloatSliceEval as BulkEvaluator>::Tape>;
+
+/// The field at points: negative inside. NaN where it can't be evaluated.
+fn field(eval: &mut FloatEval, tape: &FloatTape, pts: &[Vector3<f32>]) -> Vec<f32> {
+    if pts.is_empty() {
+        return Vec::new();
+    }
+    let xs: Vec<f32> = pts.iter().map(|p| p.x).collect();
+    let ys: Vec<f32> = pts.iter().map(|p| p.y).collect();
+    let zs: Vec<f32> = pts.iter().map(|p| p.z).collect();
+    eval.eval(tape, &xs, &ys, &zs)
+        .map(|v| v.to_vec())
+        .unwrap_or_else(|_| vec![f32::NAN; pts.len()])
+}
 
 /// At most this many surface samples for wall thickness.
 const WALL_SAMPLES: usize = 40_000;
@@ -698,6 +905,200 @@ mod tests {
         close(h.bounds.center()[0], 12.5, 0.02);
         close(h.bounds.center()[1], 7.0, 0.02);
         close(h.bounds.size()[0], 6.6, 0.03);
+    }
+
+    /// What the part has at the feature named "f", in a 20 × 20 × 10 mm block or `body`.
+    fn state_in(body: &str, f: &str, part: &str) -> (FeatureState, f32) {
+        let script = format!("let body = {body};\nlet f = feature(\"f\", {f});\n{part}");
+        let d = Design::build(&script).unwrap();
+        let m = measure(&d, Some(0.5), None, None, None).unwrap();
+        (m.features[0].state, m.features[0].open)
+    }
+
+    fn state(f: &str, part: &str) -> (FeatureState, f32) {
+        state_in("cuboid([0, 0, 0], [20, 20, 10])", f, part)
+    }
+
+    const BORE: &str = "hole([10, 10], 6.4, -1, 11)";
+
+    #[test]
+    fn a_hole_that_was_cut_is_open() {
+        assert_eq!(
+            state(BORE, "difference(body, f)"),
+            (FeatureState::Open, 1.0)
+        );
+        // Blind, from the top down to z = 4.
+        assert_eq!(
+            state("hole([10, 10], 6.4, 4, 11)", "difference(body, f)"),
+            (FeatureState::Open, 1.0)
+        );
+        // Crossed by another hole, which takes away part of its wall.
+        assert_eq!(
+            state(
+                BORE,
+                "difference(difference(body, f), rotate_y(cylinder([-5, 10], 4, -1, 21), 90))"
+            )
+            .0,
+            FeatureState::Open
+        );
+    }
+
+    #[test]
+    fn a_hole_that_was_never_cut_or_was_filled_is_solid() {
+        // The tool sticks out 1 mm at each end, which must not read as partly open.
+        assert_eq!(state(BORE, "body"), (FeatureState::Solid, 0.0));
+        assert_eq!(
+            state(
+                BORE,
+                "union(difference(body, f), cylinder([10, 10], 8, 0, 10))"
+            ),
+            (FeatureState::Solid, 0.0)
+        );
+        // Nor when it sticks out into the inside corner of an L, within the part's bounds.
+        assert_eq!(
+            state_in(
+                "union(cuboid([0, 0, 0], [20, 20, 4]), cuboid([0, 0, 0], [4, 20, 20]))",
+                "hole([12, 10], 5, -3, 7)",
+                "body"
+            ),
+            (FeatureState::Solid, 0.0)
+        );
+    }
+
+    #[test]
+    fn a_hole_filled_half_way_is_partly_open() {
+        let (s, open) = state(
+            BORE,
+            "union(difference(body, f), cylinder([10, 10], 8, 0, 5))",
+        );
+        assert_eq!(s, FeatureState::Partly);
+        close(open, 0.5, 0.05);
+        // A pin standing in the hole without touching its wall.
+        assert_eq!(
+            state(
+                BORE,
+                "union(difference(body, f), cylinder([10, 10], 2, 0, 10))"
+            )
+            .0,
+            FeatureState::Partly
+        );
+    }
+
+    #[test]
+    fn a_hole_through_infill_is_open_lined_or_not() {
+        // Cut before the infill, so the skin lines it.
+        assert_eq!(
+            state(BORE, "infill(difference(body, f), gyroid(8, 0.8), 1.2)"),
+            (FeatureState::Open, 1.0)
+        );
+        // Cut after it, so its wall is the ends of the lattice's sheets.
+        assert_eq!(
+            state(BORE, "difference(infill(body, gyroid(8, 0.8), 1.2), f)"),
+            (FeatureState::Open, 1.0)
+        );
+        // Not cut at all: the tool lies in lattice and skin.
+        assert_eq!(
+            state(BORE, "infill(body, gyroid(8, 0.8), 1.2)").0,
+            FeatureState::Solid
+        );
+    }
+
+    #[test]
+    fn added_material_is_solid_and_a_tool_that_misses_is_apart() {
+        assert_eq!(
+            state("cylinder([10, 10], 8, 10, 14)", "union(body, f)"),
+            (FeatureState::Solid, 0.0)
+        );
+        assert_eq!(
+            state("hole([40, 10], 6.4, -1, 11)", "difference(body, f)"),
+            (FeatureState::Apart, 0.0)
+        );
+    }
+
+    #[test]
+    fn repairs_are_counted() {
+        // The design from `repair_stray_vertices`: vertices land millimetres off where
+        // the gyroid's sheets meet the box's faces.
+        let d =
+            Design::build("intersection(cuboid([0, 0, 0], [42, 42, 14]), gyroid(7, 0.8))").unwrap();
+        let m = mesh_checked(&d.tree, &d.bounds, 0.5).unwrap();
+        let r = m.repair;
+        assert!(r.moved > 100, "{r:?}");
+        assert!(r.max_move > 2.0 * m.cell, "{r:?}");
+        assert!(r.remaining < r.moved, "{r:?}");
+        // `measure` passes it on, with the mesh's health.
+        let got = measure(&d, Some(0.5), None, None, None).unwrap();
+        assert_eq!(got.repair, r);
+        assert_eq!(got.health.non_finite, 0);
+        assert!(got.health.pieces >= 1);
+        close(got.health.signed_volume.abs(), got.volume, 0.01);
+        // A plain box needs none, and is one sound piece.
+        let d = Design::build("cuboid([0, 0, 0], [10, 10, 10])").unwrap();
+        let got = measure(&d, Some(0.5), None, None, None).unwrap();
+        assert_eq!(got.repair, Repair::default());
+        assert_eq!(got.health.pieces, 1);
+        assert_eq!(
+            (
+                got.health.open_edges,
+                got.health.flipped_edges,
+                got.health.non_finite
+            ),
+            (0, 0, 0)
+        );
+    }
+
+    #[test]
+    fn two_bodies_are_two_pieces() {
+        let d = Design::build("union(cuboid([0, 0, 0], [5, 5, 5]), cuboid([8, 0, 0], [13, 5, 5]))")
+            .unwrap();
+        let m = measure(&d, Some(0.25), None, None, None).unwrap();
+        assert_eq!((m.health.pieces, m.health.voids), (2, 0));
+        assert!(m.health.is_sound(), "{:?}", m.health);
+        // A hollow ball is one piece with a closed hollow in it.
+        let d = Design::build("difference(sphere(5), sphere(3))").unwrap();
+        let m = measure(&d, Some(0.25), None, None, None).unwrap();
+        assert_eq!((m.health.pieces, m.health.voids), (1, 1));
+    }
+
+    /// Not a test: prints the health report and what it costs for the designs named in
+    /// the study, and for a large lattice. Run with `--ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn health_of_real_meshes() {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../");
+        let file = |p: &str| std::fs::read_to_string(format!("{root}{p}")).unwrap();
+        let cases = [
+            ("examples/bracket.rhai", file("examples/bracket.rhai"), 0.5),
+            (
+                "tasks/solutions/lattice_cube.rhai",
+                file("tasks/solutions/lattice_cube.rhai"),
+                0.5,
+            ),
+            (
+                "a plain L bracket",
+                "union(cuboid([0, 0, 0], [60, 40, 6]), cuboid([0, 34, 0], [60, 40, 40]))".into(),
+                0.5,
+            ),
+            (
+                "a large lattice",
+                "intersection(cuboid([0, 0, 0], [80, 80, 80]), gyroid(5, 0.8))".into(),
+                0.15,
+            ),
+        ];
+        for (name, script, res) in cases {
+            let d = Design::build(&script).unwrap();
+            let t = std::time::Instant::now();
+            let m = mesh_checked(&d.tree, &d.bounds, res).unwrap();
+            let meshing = t.elapsed();
+            let t = std::time::Instant::now();
+            let h = mesh_health(&m.mesh);
+            println!(
+                "{name} at {res} mm: {} triangles, meshed in {meshing:.2?}, checked in {:.2?}\n  {h:?}\n  {:?}",
+                m.mesh.triangles.len(),
+                t.elapsed(),
+                m.repair
+            );
+        }
     }
 
     #[test]

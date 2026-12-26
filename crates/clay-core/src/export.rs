@@ -5,7 +5,8 @@ use std::io::Write;
 use fidget::mesh::Mesh;
 
 use crate::design::{Aabb, Design};
-use crate::measure::mesh;
+use crate::health::{MeshHealth, mesh_health};
+use crate::measure::{Meshed, Repair, mesh_checked};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
@@ -36,6 +37,10 @@ pub struct Exported {
     pub triangles: usize,
     /// Mesh cell size, in mm.
     pub resolution: f32,
+    /// Whether the mesh written is a sound solid, and in how many pieces.
+    pub health: MeshHealth,
+    /// The vertices the mesher misplaced, and what became of them.
+    pub repair: Repair,
 }
 
 /// The default export resolution: about 1/500 of the part's largest size.
@@ -51,10 +56,18 @@ pub fn export(
     out: &mut impl Write,
 ) -> Result<Exported, String> {
     let res = resolution.unwrap_or_else(|| default_export_resolution(&design.bounds));
-    let (m, cell) = mesh(&design.tree, &design.bounds, res)?;
+    let Meshed {
+        mesh: m,
+        cell,
+        repair,
+    } = mesh_checked(&design.tree, &design.bounds, res)?;
     if m.triangles.is_empty() {
         return Err("the mesh is empty: the part is thinner than the resolution".into());
     }
+    // A file is written whatever else the report says: a mesh with an edge shared by
+    // three triangles still prints. Points that aren't numbers make no file at all.
+    let health = mesh_health(&m);
+    health.refuse()?;
     let bytes = match format {
         Format::Stl => {
             let mut buf = Vec::new();
@@ -68,6 +81,8 @@ pub fn export(
         bytes: bytes.len(),
         triangles: m.triangles.len(),
         resolution: cell,
+        health,
+        repair,
     })
 }
 
@@ -136,6 +151,10 @@ mod tests {
         let e = export(&d, Format::Stl, Some(0.5), &mut stl).unwrap();
         // Binary STL: 80-byte header, a count, 50 bytes per triangle.
         assert_eq!(stl.len(), 84 + 50 * e.triangles);
+        // A box is one closed piece, and the mesher misplaces none of its vertices.
+        assert_eq!((e.health.pieces, e.health.open_edges), (1, 0));
+        assert_eq!(e.health.non_finite, 0);
+        assert_eq!(e.repair, Repair::default());
         assert_eq!(
             u32::from_le_bytes(stl[80..84].try_into().unwrap()) as usize,
             e.triangles

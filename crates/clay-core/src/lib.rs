@@ -8,6 +8,7 @@ mod bounds;
 mod csg;
 mod design;
 mod export;
+mod health;
 mod measure;
 mod params;
 mod render;
@@ -20,9 +21,10 @@ pub use bounds::SEARCH;
 pub use csg::{Construction, Csg, record, record_with};
 pub use design::{Aabb, BuildError, Design, Feature, PRELUDE};
 pub use export::{Exported, Format, default_export_resolution, export};
+pub use health::{MeshHealth, mesh_health};
 pub use measure::{
-    FeatureStats, Measurement, OVERHANG_ANGLE, Overhang, WALL_TOLERANCE, WallStats,
-    default_resolution, measure, mesh,
+    FeatureState, FeatureStats, Measurement, Meshed, OVERHANG_ANGLE, Overhang, Repair,
+    WALL_TOLERANCE, WallStats, default_resolution, measure, mesh, mesh_checked,
 };
 pub use params::{Overrides, Param};
 pub use render::{Rendered, Section, VIEW_NAMES, View, render};

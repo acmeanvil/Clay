@@ -50,12 +50,17 @@ pub enum Check {
     },
     /// A named feature (`feature("name", …)` in the script): its center and size,
     /// compared on `axes` ("xy" by default for two values, "xyz" for three; e.g. "xz").
+    /// These are of the feature's own shape (for a hole, the tool), so they pass whether
+    /// or not the part was cut. `cut = true` also requires the finished part to be open
+    /// there (a hole that was cut and not filled again); `cut = false` requires it to
+    /// be solid (a boss, a plate). Without `cut`, what the part has there isn't checked.
     Feature {
         name: String,
         axes: Option<String>,
         center: Option<Vec<f32>>,
         size: Option<Vec<f32>>,
         tol: f32,
+        cut: Option<bool>,
     },
     /// Points that must be solid.
     Inside {
@@ -290,6 +295,7 @@ fn check_one(c: &Check, d: &Design, m: &Measurement) -> Outcome {
             center,
             size,
             tol,
+            cut,
         } => {
             let n = center.as_ref().or(size.as_ref()).map_or(2, Vec::len);
             let axes: Vec<usize> = axes
@@ -300,14 +306,19 @@ fn check_one(c: &Check, d: &Design, m: &Measurement) -> Outcome {
                 .collect();
             let pick = |p: [f32; 3]| axes.iter().map(|&a| p[a]).collect::<Vec<f32>>();
             let label = format!(
-                "feature \"{name}\"{}{} ± {tol}",
+                "feature \"{name}\"{}{} ± {tol}{}",
                 center
                     .as_ref()
                     .map(|c| format!(" at {}", v(c)))
                     .unwrap_or_default(),
                 size.as_ref()
                     .map(|s| format!(" size {}", v(s)))
-                    .unwrap_or_default()
+                    .unwrap_or_default(),
+                match cut {
+                    Some(true) => ", cut into the part",
+                    Some(false) => ", solid in the part",
+                    None => "",
+                }
             );
             match m.features.iter().find(|f| &f.name == name) {
                 None => Outcome {
@@ -330,10 +341,20 @@ fn check_one(c: &Check, d: &Design, m: &Measurement) -> Outcome {
                     let (gc, gs) = (pick(f.bounds.center()), pick(f.bounds.size()));
                     let ok_c = center.as_ref().is_none_or(|c| within(&gc, c, *tol));
                     let ok_s = size.as_ref().is_none_or(|s| within(&gs, s, *tol));
+                    let want = cut.map(|c| match c {
+                        true => clay_core::FeatureState::Open,
+                        false => clay_core::FeatureState::Solid,
+                    });
+                    let ok_state = want.is_none_or(|w| f.state == w);
                     Outcome {
                         label,
-                        pass: ok_c && ok_s,
-                        detail: format!("measured center {}, size {}", v(&gc), v(&gs)),
+                        pass: ok_c && ok_s && ok_state,
+                        detail: format!(
+                            "measured center {}, size {}; in the part it is {}",
+                            v(&gc),
+                            v(&gs),
+                            f.state.describe()
+                        ),
                     }
                 }
             }
@@ -733,4 +754,65 @@ pub fn connected(
         reached,
         v(to)
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bore_task(cut: &str) -> Task {
+        toml::from_str(&format!(
+            r#"id = "ring"
+title = "A ring"
+brief = "A 12 mm ring, 10 mm tall, with a 6.4 mm bore named bore."
+
+[[checks]]
+kind = "feature"
+name = "bore"
+center = [0, 0]
+size = [6.4, 6.4]
+tol = 0.05
+{cut}
+"#
+        ))
+        .unwrap()
+    }
+
+    const UNCUT: &str = r#"let bore = feature("bore", hole([0, 0], 6.4, -1, 11));
+cylinder([0, 0], 6, 0, 10)"#;
+    const FILLED: &str = r#"let bore = feature("bore", hole([0, 0], 6.4, -1, 11));
+let ring = difference(cylinder([0, 0], 6, 0, 10), bore);
+union(ring, cylinder([0, 0], 4, 0, 10))"#;
+    const CUT: &str = r#"let bore = feature("bore", hole([0, 0], 6.4, -1, 11));
+difference(cylinder([0, 0], 6, 0, 10), bore)"#;
+
+    #[test]
+    fn a_feature_check_with_cut_needs_the_hole_to_be_there() {
+        let task = bore_task("cut = true");
+        for wrong in [UNCUT, FILLED] {
+            let r = check(&task, wrong);
+            assert!(!r.passed(), "{}", r.text(&task));
+            assert!(r.outcomes[0].detail.contains("solid"), "{}", r.text(&task));
+        }
+        let r = check(&task, CUT);
+        assert!(r.passed(), "{}", r.text(&task));
+        assert!(r.outcomes[0].detail.contains("open"), "{}", r.text(&task));
+    }
+
+    #[test]
+    fn a_feature_check_without_cut_is_as_before() {
+        // The tool is measured, not the part, so all three pass.
+        let task = bore_task("");
+        for script in [UNCUT, FILLED, CUT] {
+            let r = check(&task, script);
+            assert!(r.passed(), "{}", r.text(&task));
+        }
+    }
+
+    #[test]
+    fn cut_false_needs_material() {
+        let task = bore_task("cut = false");
+        assert!(check(&task, UNCUT).passed());
+        assert!(!check(&task, CUT).passed());
+    }
 }
