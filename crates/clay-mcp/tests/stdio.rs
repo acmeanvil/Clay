@@ -319,3 +319,233 @@ fn gaps_are_reported_against_a_minimum() {
     );
     assert!(text.contains("400.0 mm²"), "{text}");
 }
+
+const PLATE: &str = r#"
+let t = param("t", 8.0, #{ min: 3.0, max: 12.0, unit: "mm" });
+let r = param("r", 3.0, #{ min: 1.0, max: 8.0, unit: "mm" });
+let plate = rounded_box([0, 0, 0], [40, 20, t], 0.5);
+difference(plate, feature("bore", hole([20, 10], 2 * r, -1, 13)))
+"#;
+
+/// The size `measure` reports for a design.
+fn measured_size(s: &mut Server, design: &str) -> (Vec<f32>, String) {
+    let (err, text, _) = s.call("measure", json!({"design": design, "resolution": 0.5}));
+    assert!(!err, "{text}");
+    (numbers_after(&text, "; size "), text)
+}
+
+#[test]
+fn a_build_from_a_base_changes_parameters() {
+    let mut s = Server::start(&std::env::temp_dir());
+    let (err, text, _) = s.call("build", json!({"script": PLATE}));
+    assert!(!err, "{text}");
+    assert!(text.contains("\n- t = 8 mm (range 3 to 12)"), "{text}");
+    assert!(text.contains("\n- r = 3 mm (range 1 to 8)"), "{text}");
+
+    let (err, text, _) = s.call("build", json!({"base": "d1", "set": {"t": 5}}));
+    assert!(!err, "{text}");
+    assert!(text.starts_with("Built d2 from d1.\n"), "{text}");
+    assert!(
+        text.contains("\n- t = 5 mm (range 3 to 12; default 8)"),
+        "{text}"
+    );
+    assert!(text.contains("changed from d1:\n- t: 8 → 5 mm"), "{text}");
+    assert!(text.contains("approximate bounds moved: were "), "{text}");
+    assert!(!text.contains("features added"), "{text}");
+    let (size, text) = measured_size(&mut s, "d2");
+    close(&size, &[40.0, 20.0, 5.0], 0.05, &text);
+    assert!(text.starts_with("d2 (t = 5), measured at"), "{text}");
+
+    // Values carry along a chain.
+    let (err, text, _) = s.call("build", json!({"base": "d2", "set": {"r": 4}}));
+    assert!(!err, "{text}");
+    assert!(text.contains("changed from d2:\n- r: 3 → 4 mm"), "{text}");
+    let (size, text) = measured_size(&mut s, "d3");
+    close(&size, &[40.0, 20.0, 5.0], 0.05, &text);
+    assert!(text.starts_with("d3 (t = 5, r = 4), measured"), "{text}");
+    let bore = numbers_after(&text[text.find("- bore").unwrap()..], ", size ");
+    close(&bore[..2], &[8.0, 8.0], 0.05, &text);
+    let (_, text, _) = s.call("render", json!({"design": "d3", "size": 64}));
+    assert!(text.starts_with("d3 (t = 5, r = 4), "), "{text}");
+    let file = format!("clay-mcp-base-{}.stl", std::process::id());
+    let (err, text, _) = s.call(
+        "export",
+        json!({"design": "d3", "path": file, "resolution": 0.5}),
+    );
+    assert!(
+        !err && text.starts_with("Wrote d3 (t = 5, r = 4) to "),
+        "{text}"
+    );
+    std::fs::remove_file(std::env::temp_dir().join(file)).ok();
+
+    // The base is as it was.
+    let (size, text) = measured_size(&mut s, "d1");
+    close(&size, &[40.0, 20.0, 8.0], 0.05, &text);
+    assert!(text.starts_with("d1, measured"), "{text}");
+
+    // The same values again, with no `set` or with the value it has.
+    for args in [
+        json!({"base": "d3"}),
+        json!({"base": "d3", "set": {"t": 5}}),
+    ] {
+        let (err, text, _) = s.call("build", args);
+        assert!(!err, "{text}");
+        assert!(text.contains("nothing changed from d3"), "{text}");
+    }
+
+    // A script with values of its own.
+    let (err, text, _) = s.call("build", json!({"script": PLATE, "set": {"t": 10}}));
+    assert!(!err, "{text}");
+    assert!(text.contains("t = 10 mm"), "{text}");
+    assert!(!text.contains("changed"), "{text}");
+}
+
+#[test]
+fn a_build_from_a_base_lists_features_added_and_gone() {
+    let mut s = Server::start(&std::env::temp_dir());
+    let script = r#"
+    let n = param("n", 1, #{ min: 1, max: 2, unit: "" });
+    let name = if n > 1.5 { "two" } else { "one" };
+    feature(name, sphere(5))
+    "#;
+    s.call("build", json!({"script": script}));
+    let (err, text, _) = s.call("build", json!({"base": "d1", "set": {"n": 2}}));
+    assert!(!err, "{text}");
+    assert!(text.contains("- n: 1 → 2"), "{text}");
+    assert!(text.contains("- approximate bounds: no change"), "{text}");
+    assert!(text.contains("- features added: two"), "{text}");
+    assert!(text.contains("- features gone: one"), "{text}");
+}
+
+#[test]
+fn a_build_from_a_base_explains_what_is_wrong() {
+    let mut s = Server::start(&std::env::temp_dir());
+    s.call("build", json!({"script": PLATE}));
+    for (args, said) in [
+        (json!({"script": PLATE, "base": "d1"}), "not both"),
+        (json!({"set": {"t": 5}}), "not neither"),
+        (
+            json!({"base": "d1", "set": {"th": 5}}),
+            "unknown parameter 'th'; this design declares: t (mm, 3 to 12), r (mm, 1 to 8)",
+        ),
+        (
+            json!({"base": "d1", "set": {"t": 20}}),
+            "parameter t = 20 mm is outside 3 to 12 mm",
+        ),
+        // d4 failed just above.
+        (json!({"base": "d4"}), "\"d4\" didn't build"),
+        (
+            json!({"base": "nonsense"}),
+            "there is no design \"nonsense\"",
+        ),
+    ] {
+        let (err, text, _) = s.call("build", args.clone());
+        assert!(err && text.contains(said), "{args}: {text}");
+    }
+    // This build's own id (d8), and later ones, are refused without waiting.
+    for base in ["d8", "d50"] {
+        let start = std::time::Instant::now();
+        let (err, text, _) = s.call("build", json!({"base": base}));
+        assert!(
+            err && text.contains(&format!("there is no design \"{base}\"")),
+            "{text}"
+        );
+        assert!(text.contains("must be an earlier one"), "{text}");
+        assert!(start.elapsed().as_secs_f32() < 1.5, "{:?}", start.elapsed());
+    }
+}
+
+#[test]
+fn a_build_from_a_base_sent_with_the_base_waits_for_it() {
+    let mut s = Server::start(&std::env::temp_dir());
+    let calls = [
+        ("build", json!({"script": PLATE})),
+        ("build", json!({"base": "d1", "set": {"t": 4}})),
+        ("measure", json!({"design": "d2", "resolution": 0.5})),
+        // Refused for its arguments, but still d3, so the next one is d4.
+        ("build", json!({"base": "d2", "sett": {"t": 5}})),
+        ("build", json!({"base": "d2", "set": {"t": 6}})),
+        ("measure", json!({"design": "d3"})),
+    ];
+    let mut ids = Vec::new();
+    for (name, args) in &calls {
+        s.next += 1;
+        ids.push(s.next);
+        s.send(
+            json!({"jsonrpc": "2.0", "id": s.next, "method": "tools/call",
+                      "params": {"name": name, "arguments": args}}),
+        );
+    }
+    let mut replies = std::collections::HashMap::new();
+    while replies.len() < ids.len() {
+        let mut line = String::new();
+        assert!(s.stdout.read_line(&mut line).unwrap() > 0, "server closed");
+        let v: Value = serde_json::from_str(&line).unwrap();
+        if let Some(id) = v["id"].as_u64() {
+            replies.insert(id, v);
+        }
+    }
+    let reply = |k: usize| text_of(&replies[&ids[k]]);
+    assert!(reply(1).starts_with("Built d2 from d1."), "{}", reply(1));
+    let measured = reply(2);
+    assert!(measured.starts_with("d2 (t = 4),"), "{measured}");
+    close(
+        &numbers_after(&measured, "; size "),
+        &[40.0, 20.0, 4.0],
+        0.05,
+        &measured,
+    );
+    assert!(reply(3).contains("unknown field `sett`"), "{}", reply(3));
+    assert!(reply(4).starts_with("Built d4 from d2."), "{}", reply(4));
+    assert!(reply(5).contains("\"d3\" didn't build"), "{}", reply(5));
+}
+
+#[test]
+fn unknown_arguments_are_refused() {
+    let mut s = Server::start(&std::env::temp_dir());
+    s.call("build", json!({"script": "sphere(5)"}));
+    for (tool, args, wrong, accepted) in [
+        ("guide", json!({"topic": "holes"}), "topic", "no fields"),
+        (
+            "build",
+            json!({"script": "sphere(5)", "params": {}}),
+            "params",
+            "`script`, `base`, `set`",
+        ),
+        (
+            "render",
+            json!({"design": "d1", "veiw": "top"}),
+            "veiw",
+            "`view`",
+        ),
+        (
+            "render",
+            json!({"design": "d1", "section": {"axis": "x", "at": 0, "kep": "above"}}),
+            "kep",
+            "`axis`, `at`, `keep`",
+        ),
+        (
+            "measure",
+            json!({"design": "d1", "min_wal": 1}),
+            "min_wal",
+            "`min_wall`",
+        ),
+        (
+            "export",
+            json!({"design": "d1", "path": "x.stl", "res": 1}),
+            "res",
+            "`resolution`",
+        ),
+    ] {
+        // `call` checks that this is a tool result, not a protocol error.
+        let (err, text, _) = s.call(tool, args);
+        assert!(err, "{tool}: {text}");
+        assert!(
+            text.contains(&format!("unknown field `{wrong}`")) && text.contains(accepted),
+            "{tool}: {text}"
+        );
+    }
+    // A design without parameters keeps the plain replies.
+    let (_, text, _) = s.call("measure", json!({"design": "d1", "resolution": 0.5}));
+    assert!(text.starts_with("d1, measured"), "{text}");
+}

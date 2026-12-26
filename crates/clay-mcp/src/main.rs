@@ -1,22 +1,33 @@
 //! Clay's geometry MCP server (milestone 1), over stdio: `guide`, `build`, `render`,
 //! `measure` and `export`. An agent writes a design script, builds it, looks at renders,
-//! checks measurements and exports a mesh.
+//! checks measurements and exports a mesh. `build` also takes an earlier build's id as
+//! `base`, to change its parameters without sending the script again.
 //!
 //! Built designs are kept in memory by id (`d1`, `d2`, …) for the life of the process. An
 //! id is given out when `build` is called, in call order, so an agent that sends `build`
 //! and `measure` together (guessing the id) gets the measurement once the build is done.
 //! Exports are written relative to the working directory the server was started in.
 
+mod designs;
+
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
-use clay_core::{Design, Format, Section, View};
+use clay_core::{Design, Format, Overrides, Section, View};
+use designs::Built;
 use rmcp::handler::server::router::tool::ToolRouter;
+use rmcp::handler::server::tool::ToolCallContext;
 use rmcp::handler::server::wrapper::Parameters;
-use rmcp::model::{CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerConfig};
-use rmcp::{ErrorData, ServerHandler, ServiceExt, schemars, tool, tool_handler, tool_router};
+use rmcp::model::{
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
+    ServerCapabilities, ServerConfig,
+};
+use rmcp::service::RequestContext;
+use rmcp::{
+    ErrorData, RoleServer, ServerHandler, ServiceExt, schemars, tool, tool_handler, tool_router,
+};
 use serde::Deserialize;
 
 /// Designs kept at once; the oldest are dropped first.
@@ -26,7 +37,7 @@ const MAX_SIZE: u32 = 1536;
 
 #[derive(Default)]
 struct Store {
-    designs: HashMap<String, Arc<Design>>,
+    designs: HashMap<String, Arc<Built>>,
     /// Builds that failed, with the reason, so a call that asked for one can say why.
     failed: HashMap<String, String>,
     /// Builds still running.
@@ -45,7 +56,7 @@ impl Store {
     }
 
     /// Record how the build `id` ended.
-    fn finish(&mut self, id: &str, result: Result<Design, String>) {
+    fn finish(&mut self, id: &str, result: Result<Built, String>) {
         self.pending.remove(id);
         match result {
             Ok(d) => {
@@ -78,13 +89,27 @@ struct Clay {
     tool_router: ToolRouter<Self>,
 }
 
+/// For tools that take no arguments, so that any sent are refused like other tools'.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct NoArguments {}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct BuildRequest {
-    /// The design script (Rhai; see `guide`). Its last expression is the part.
-    script: String,
+    /// The design script (Rhai; see `guide`). Its last expression is the part. Give this or
+    /// `base`, not both.
+    script: Option<String>,
+    /// An earlier build's id (for example "d3"): build its script again, with its parameter
+    /// values and then `set`. Give this or `script`, not both.
+    base: Option<String>,
+    /// Values for parameters the script declares with `param`, by name (for example
+    /// {"t": 7.5}). Parameters not named keep `base`'s values, or their defaults.
+    set: Option<Overrides>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct SectionArg {
     /// "x", "y" or "z": the axis the cutting plane is normal to.
     axis: String,
@@ -95,6 +120,7 @@ struct SectionArg {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct RenderRequest {
     /// The design's id from `build` (for example "d3").
     design: String,
@@ -113,6 +139,7 @@ struct RenderRequest {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct MeasureRequest {
     /// The design's id from `build`.
     design: String,
@@ -132,6 +159,7 @@ struct MeasureRequest {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct ExportRequest {
     /// The design's id from `build`.
     design: String,
@@ -273,7 +301,7 @@ impl Clay {
     }
 
     /// The design `id`, waiting for its build if it's still running.
-    async fn design(&self, id: &str) -> Result<Arc<Design>, String> {
+    async fn design(&self, id: &str) -> Result<Arc<Built>, String> {
         let id = id.trim();
         let start = tokio::time::Instant::now();
         let deadline = start + WAIT_FOR_BUILD;
@@ -292,10 +320,7 @@ impl Clay {
                 }
                 // An id not given out yet may belong to a build sent in the same turn
                 // that hasn't started: wait a moment for it.
-                let ahead = id
-                    .strip_prefix('d')
-                    .and_then(|n| n.parse::<u64>().ok())
-                    .is_some_and(|n| n > store.next);
+                let ahead = number(id).is_some_and(|n| n > store.next);
                 let starting = ahead && tokio::time::Instant::now() < start + WAIT_FOR_START;
                 if !store.pending.contains(id) && !starting {
                     return Err(format!(
@@ -313,6 +338,89 @@ impl Clay {
             }
         }
     }
+
+    /// Give out the id for a build, in call order.
+    fn start_build(&self) -> String {
+        let id = self.store.lock().unwrap().reserve();
+        self.built.notify_waiters();
+        id
+    }
+
+    fn finish_build(&self, id: &str, result: Result<Built, String>) {
+        self.store.lock().unwrap().finish(id, result);
+        self.built.notify_waiters();
+    }
+
+    /// Build what `req` asks for as design `id`. Returns it and the reply's text.
+    async fn run_build(&self, id: &str, req: BuildRequest) -> Result<(Built, String), String> {
+        let (script, mut overrides, base) = match (req.script, req.base) {
+            (Some(script), None) => (script, Overrides::new(), None),
+            (None, Some(base)) => {
+                let base = base.trim().to_string();
+                // Waiting for this build or a later one would only time out.
+                if let (Some(n), Some(own)) = (number(&base), number(id))
+                    && n >= own
+                {
+                    return Err(format!(
+                        "there is no design \"{base}\" to build from: this build is {id}, and \
+                         `base` must be an earlier one"
+                    ));
+                }
+                let b = self.design(&base).await?;
+                (
+                    b.design.script.clone(),
+                    b.overrides.clone(),
+                    Some((base, b)),
+                )
+            }
+            (script, _) => {
+                return Err(format!(
+                    "build takes `script` (a whole design script) or `base` (an earlier build's \
+                     id, such as \"d1\", with `set` to change its parameters): send exactly one \
+                     of them, not {}",
+                    if script.is_some() { "both" } else { "neither" }
+                ));
+            }
+        };
+        overrides.extend(req.set.unwrap_or_default());
+        let values = overrides.clone();
+        let design = blocking(move || Design::build_with(&script, &values))
+            .await
+            .and_then(|b| b.map_err(|e| format!("Build failed: {e}")))?;
+
+        let mut text = match &base {
+            Some((from, _)) => format!("Built {id} from {from}.\n"),
+            None => format!("Built {id}.\n"),
+        };
+        text.push_str(&format!(
+            "approximate bounds (within about 2 mm; `measure` gives exact ones): {} to {}, \
+             about {}",
+            v3(design.bounds.min),
+            v3(design.bounds.max),
+            size3(design.bounds.size())
+        ));
+        if !design.features.is_empty() {
+            text.push_str("\nnamed features: ");
+            text.push_str(
+                &design
+                    .features
+                    .iter()
+                    .map(|f| format!("{} (near {})", f.name, v3(f.bounds.center())))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            );
+        }
+        text.push_str(&designs::list_parameters(&design.parameters));
+        if let Some((from, b)) = &base {
+            text.push_str(&designs::changes(from, &b.design, &design));
+        }
+        Ok((Built { design, overrides }, text))
+    }
+}
+
+/// The number in an id such as `d3`.
+fn number(id: &str) -> Option<u64> {
+    id.strip_prefix('d').and_then(|n| n.parse().ok())
 }
 
 /// Run CPU-heavy geometry work off the async runtime.
@@ -329,53 +437,37 @@ impl Clay {
             named features and an example. Read it before writing your first design.",
         annotations(read_only_hint = true)
     )]
-    async fn guide(&self) -> Result<CallToolResult, ErrorData> {
+    async fn guide(
+        &self,
+        Parameters(NoArguments {}): Parameters<NoArguments>,
+    ) -> Result<CallToolResult, ErrorData> {
         ok(vec![ContentBlock::text(clay_core::GUIDE)])
     }
 
     #[tool(
         description = "Build a design from a script (Rhai; see `guide`): runs it and finds \
-            the part's approximate bounds. Returns an id (d1, d2, …) for render, measure and \
-            export. Errors say what went wrong and where. Units are mm, Z up.",
+            the part's approximate bounds. Or give `base` (an earlier build's id) instead of \
+            `script`, with `set` to change parameters, to build a variant without sending the \
+            script again; the reply says what changed, and `base` stays as it was. Returns a \
+            new id (d1, d2, …) for render, measure and export, and lists the design's \
+            parameters. Errors say what went wrong and where. Units are mm, Z up.",
         annotations(read_only_hint = true)
     )]
     async fn build(
         &self,
         Parameters(req): Parameters<BuildRequest>,
     ) -> Result<CallToolResult, ErrorData> {
-        let id = self.store.lock().unwrap().reserve();
-        self.built.notify_waiters();
-        let built = blocking(move || Design::build(&req.script))
-            .await
-            .and_then(|b| b.map_err(|e| format!("Build failed: {e}")));
-        let d = match built {
-            Ok(d) => d,
-            Err(e) => {
-                self.store.lock().unwrap().finish(&id, Err(e.clone()));
-                self.built.notify_waiters();
-                return fail(e);
+        let id = self.start_build();
+        match self.run_build(&id, req).await {
+            Ok((built, text)) => {
+                self.finish_build(&id, Ok(built));
+                ok(vec![ContentBlock::text(text)])
             }
-        };
-        let mut text = format!(
-            "approximate bounds (within about 2 mm; `measure` gives exact ones): {} to {}, \
-             about {}",
-            v3(d.bounds.min),
-            v3(d.bounds.max),
-            size3(d.bounds.size())
-        );
-        if !d.features.is_empty() {
-            text.push_str("\nnamed features: ");
-            text.push_str(
-                &d.features
-                    .iter()
-                    .map(|f| format!("{} (near {})", f.name, v3(f.bounds.center())))
-                    .collect::<Vec<_>>()
-                    .join(", "),
-            );
+            Err(e) => {
+                self.finish_build(&id, Err(e.clone()));
+                fail(e)
+            }
         }
-        self.store.lock().unwrap().finish(&id, Ok(d));
-        self.built.notify_waiters();
-        ok(vec![ContentBlock::text(format!("Built {id}.\n{text}"))])
     }
 
     #[tool(
@@ -434,17 +526,18 @@ impl Clay {
             (None, None, None) => View::Named("iso"),
         };
         let size = req.size.unwrap_or(DEFAULT_SIZE).clamp(64, MAX_SIZE);
-        let id = req.design.trim().to_string();
-        let rendered = match blocking(move || clay_core::render(&d, view, size, section)).await {
-            Ok(r) => r,
-            Err(e) => return fail(e),
-        };
+        let name = d.name(req.design.trim());
+        let rendered =
+            match blocking(move || clay_core::render(&d.design, view, size, section)).await {
+                Ok(r) => r,
+                Err(e) => return fail(e),
+            };
         let r = match rendered {
             Ok(r) => r,
             Err(e) => return fail(format!("Render failed: {e}")),
         };
         let mut text = format!(
-            "{id}, {}{}: {}×{} px, {:.3} mm per pixel.",
+            "{name}, {}{}: {}×{} px, {:.3} mm per pixel.",
             view.describe(),
             section
                 .map(|s| format!(", {}", s.describe()))
@@ -492,8 +585,11 @@ impl Clay {
         // Same rule as clay-check: a few hundredths short of the minimum is measuring error.
         let limit = min_wall.map(|w| w - clay_core::WALL_TOLERANCE);
         let gap_limit = min_gap.map(|g| g - clay_core::WALL_TOLERANCE);
+        let name = d.name(req.design.trim());
         let measured =
-            match blocking(move || clay_core::measure(&d, res, limit, gap_limit, angle)).await {
+            match blocking(move || clay_core::measure(&d.design, res, limit, gap_limit, angle))
+                .await
+            {
                 Ok(m) => m,
                 Err(e) => return fail(e),
             };
@@ -505,7 +601,7 @@ impl Clay {
             "{}, measured at {:.3} mm resolution ({} triangles).\n\
              bounds: {} to {}; size {}\n\
              volume: {:.1} mm³; surface area: {:.1} mm²\n",
-            req.design.trim(),
+            name,
             m.resolution,
             m.triangles,
             v3(m.bounds.min),
@@ -618,9 +714,15 @@ impl Clay {
         }
         let res = req.resolution;
         let target = path.clone();
+        // Only a design with parameters needs naming: the others can't be confused by value.
+        let from = if d.design.parameters.is_empty() {
+            String::new()
+        } else {
+            format!("{} to ", d.name(req.design.trim()))
+        };
         let written = blocking(move || -> Result<clay_core::Exported, String> {
             let mut buf = Vec::new();
-            let e = clay_core::export(&d, format, res, &mut buf)?;
+            let e = clay_core::export(&d.design, format, res, &mut buf)?;
             std::fs::write(&target, &buf).map_err(|e| e.to_string())?;
             Ok(e)
         })
@@ -628,7 +730,7 @@ impl Clay {
         match written {
             Ok(Ok(e)) => {
                 let mut t = format!(
-                    "Wrote {} ({} bytes, {} triangles, {:.3} mm resolution).",
+                    "Wrote {from}{} ({} bytes, {} triangles, {:.3} mm resolution).",
                     path.display(),
                     e.bytes,
                     e.triangles,
@@ -654,8 +756,29 @@ impl ServerHandler for Clay {
             .with_server_info(Implementation::new("clay", env!("CARGO_PKG_VERSION")))
             .with_instructions(
                 "Clay builds parts from design scripts. Read `guide` first; then build, render \
-                 (several views and sections), measure, fix, and export.",
+                 (several views and sections), measure, fix, and export. To try other values of \
+                 a script's parameters, `build` with `base` and `set` instead of resending it.",
             )
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        // rmcp refuses bad arguments before `build` runs. Such a build must still use up its
+        // id, or the next one sent with it would take the id the agent expects of this one.
+        if request.name == "build" {
+            let args = request.arguments.clone().unwrap_or_default();
+            if let Err(e) = BuildRequest::deserialize(rmcp::serde_json::Value::Object(args)) {
+                let e = format!("Build failed: bad arguments: {e}");
+                let id = self.start_build();
+                self.finish_build(&id, Err(e.clone()));
+                return Ok(CallToolResult::error(vec![ContentBlock::text(e)]).into());
+            }
+        }
+        let call = ToolCallContext::new(self, request, context);
+        self.tool_router.call(call).await
     }
 }
 

@@ -327,6 +327,78 @@ def make_package(program: Path, script: Path, folder: Path, thickness: float) ->
     return folder
 
 
+def solve_package(
+    package,
+    about: dict,
+    thickness: float,
+    mesh: float,
+    work: Path,
+    force_n: Sequence[float],
+    hold: str = "screws",
+    preload_n: float | None = None,
+) -> dict:
+    """Solve a loaded package on one mesh; the row for it, all but its `seconds`.
+
+    `about` is what the package's names and volumes say (see `Solver.package`), and
+    `thickness` sets the screws' length."""
+    from load import DIRECT_SOLVERS, solve
+
+    screws = None
+    if hold == "screws":
+        from load import Screws
+
+        screws = Screws(
+            walls=SCREW_WALLS,
+            diameter_mm=SCREW_DIAMETER_MM,
+            ground_length_mm=thickness + GROUND_BEYOND_MM,
+            wall_stiffness_n_m3=WALL_STIFFNESS_N_M3,
+            preload_n=preload_n,
+        )
+    fillet = FILLET if FILLET in package.selections else None
+    found = solve(
+        package,
+        FIXED,
+        LOADED,
+        force_n,
+        mesh,
+        work,
+        hold=hold,
+        screws=screws,
+        fillet=fillet,
+        fillet_mesh_mm=mesh * FILLET_MESH if fillet else None,
+    )
+    if found.get("hold", hold) != hold:
+        raise ValueError(f"asked to hold by {hold}, but solved held {found['hold']}")
+    moved = found["displacement_mm"]
+    stress = found.get("stress_mpa") or {}
+    wall = found.get("wall") or {}
+    row = {
+        "thickness_mm": thickness,
+        "mesh_mm": mesh,
+        "mass_g": found["mass_g"],
+        # Down is -z, so the most downward node has the least z displacement.
+        "largest_down_mm": -moved["min"][2],
+        "mean_down_mm": -moved["mean"][2],
+        # NaN for one the solver left out, which never passes; None stays None.
+        **{f"stress_{n}_mpa": stress.get(n, math.nan) for n in (*STRESSES, "peak")},
+        "stress_body_at_mm": stress.get("body_at_mm"),
+        "stress_peak_at_mm": stress.get("peak_at_mm"),
+        "yield_mpa": found.get("yield_mpa"),
+        "screws": found.get("screws", []),
+        "contact_n": wall.get("push_n"),
+        "contact_area_mm2": wall.get("area_mm2"),
+        "contact_top_n": wall.get("top_push_n"),
+        **about,
+        "reaction_n": found["reaction_n"],
+        "balance_error": found["balance_error"],
+        "solver": found["solver"],
+        "direct_solver": any(name in found["solver"] for name in DIRECT_SOLVERS),
+        "elements": found["elements"],
+    }
+    row["failed_checks"] = failed_checks(row)
+    return row
+
+
 class Solver:
     """Packages and solves thicknesses, one at a time, keeping every row in `rows`."""
 
@@ -390,65 +462,13 @@ class Solver:
     def solve(self, thickness: float, mesh: float, preload_n: float | None = None) -> dict:
         """Solve one thickness; the row for it."""
         start = time.perf_counter()
-        from load import DIRECT_SOLVERS, solve
-
         package, about = self.package(thickness)
         work = self.out / f"t_{label(thickness)}" / f"mesh_{label(mesh)}"
         if preload_n is not None:
             work = work.with_name(f"{work.name}_preload")
-        screws = None
-        if self.hold == "screws":
-            from load import Screws
-
-            screws = Screws(
-                walls=SCREW_WALLS,
-                diameter_mm=SCREW_DIAMETER_MM,
-                ground_length_mm=thickness + GROUND_BEYOND_MM,
-                wall_stiffness_n_m3=WALL_STIFFNESS_N_M3,
-                preload_n=preload_n,
-            )
-        fillet = FILLET if FILLET in package.selections else None
-        found = solve(
-            package,
-            FIXED,
-            LOADED,
-            FORCE_N,
-            mesh,
-            work,
-            hold=self.hold,
-            screws=screws,
-            fillet=fillet,
-            fillet_mesh_mm=mesh * FILLET_MESH if fillet else None,
+        row = solve_package(
+            package, about, thickness, mesh, work, FORCE_N, hold=self.hold, preload_n=preload_n
         )
-        if found.get("hold", self.hold) != self.hold:
-            raise ValueError(f"asked to hold by {self.hold}, but solved held {found['hold']}")
-        moved = found["displacement_mm"]
-        stress = found.get("stress_mpa") or {}
-        wall = found.get("wall") or {}
-        row = {
-            "thickness_mm": thickness,
-            "mesh_mm": mesh,
-            "mass_g": found["mass_g"],
-            # Down is -z, so the most downward node has the least z displacement.
-            "largest_down_mm": -moved["min"][2],
-            "mean_down_mm": -moved["mean"][2],
-            # NaN for one the solver left out, which never passes; None stays None.
-            **{f"stress_{n}_mpa": stress.get(n, math.nan) for n in (*STRESSES, "peak")},
-            "stress_body_at_mm": stress.get("body_at_mm"),
-            "stress_peak_at_mm": stress.get("peak_at_mm"),
-            "yield_mpa": found.get("yield_mpa"),
-            "screws": found.get("screws", []),
-            "contact_n": wall.get("push_n"),
-            "contact_area_mm2": wall.get("area_mm2"),
-            "contact_top_n": wall.get("top_push_n"),
-            **about,
-            "reaction_n": found["reaction_n"],
-            "balance_error": found["balance_error"],
-            "solver": found["solver"],
-            "direct_solver": any(name in found["solver"] for name in DIRECT_SOLVERS),
-            "elements": found["elements"],
-        }
-        row["failed_checks"] = failed_checks(row)
         row["seconds"] = round(time.perf_counter() - start, 2)
         return row
 

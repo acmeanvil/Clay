@@ -101,7 +101,8 @@ infill(difference(disc, cut), schwarz_p(10, 1.2), 1.5)
 given another value without editing the script, and returns it as a decimal. `min`, `max` and
 `unit` are all required; `unit` is `"mm"`, `"deg"` or `""` and nothing is converted. A value
 outside `min` to `max` is refused. Declare parameters at the top of the script, each once, not
-inside a `fn`: pass them to the `fn` as arguments.
+inside a `fn`: pass them to the `fn` as arguments. To try another value, don't send the
+script again: call `build` with `base` (the earlier id) and `set`, such as `{"t": 7.5}`.
 
 ```rhai
 // A door wedge whose length and slope can be changed.
