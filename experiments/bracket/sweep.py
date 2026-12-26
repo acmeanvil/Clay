@@ -55,7 +55,9 @@ FILLET_MESH = 0.5  # the fillet's mesh size, as a share of the mesh size
 SCREW_WALLS = ("hole_1/wall", "hole_2/wall")
 SCREW_DIAMETER_MM = 5.0
 GROUND_BEYOND_MM = 5.0  # a screw's length to ground is the thickness plus this
-WALL_STIFFNESS_N_M3 = 1e14
+# Stiff enough to count as rigid: 1e14 changes the deflection by 0.8% at 7 mm, takes seven
+# times as long, and doesn't converge with the whole load at once.
+WALL_STIFFNESS_N_M3 = 1e13
 PRELOAD_N = 6350.0  # M5 class 8.8 at 70% of yield
 # What load.py leaves out of the body's stress (docs/bracket-realistic.md, section 2).
 EXCLUSIONS_MM = {"from_each_hole_axis": 6.0, "from_the_wall": 1.0}
