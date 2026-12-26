@@ -1,0 +1,16 @@
+[package]
+name = "sculta-step"
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+description = "Trial: a Clay construction tree through Sculta's mesh booleans and STEP writer"
+
+# Its own workspace, so Clay's crates never depend on Sculta.
+[workspace]
+
+[dependencies]
+# Sculta v0.5.1, commit 6b63c235f32a2a57ebeb0b914f04cd6b4e669208, GPL-3.0-or-later.
+sculta-core = { path = "C:/Nate/SRC/Git_Repos/sculta/crates/sculta-core" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
