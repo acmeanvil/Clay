@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import shutil
 import subprocess
 import sys
@@ -967,6 +968,41 @@ def test_the_shipped_problem(bench):
     assert not any(hint in text for hint in ("7.5", "79.7", "7.25"))
 
 
+def test_the_problem_with_two_thicknesses(bench):
+    path = attempt.HERE / "problems" / "l_bracket_two.toml"
+    problem = attempt.read_problem(path.read_bytes())
+    script = (path.parent / problem["script"]).resolve()
+    assert script == sweep.REPO / "examples" / "l_bracket_two.rhai" and script.is_file()
+    steps = {name: p["step"] for name, p in problem["parameters"].items()}
+    assert steps == {"t": 0.25, "a": 0.25, "r": 1}
+    assert problem["force_down_n"] == 300 and problem["safety_factor"] == 2
+    assert problem["mesh_mm"] == 2 and problem["confirm_mesh_mm"] == [1.4, 1.0]
+    assert problem["max_attempts"] == 15
+
+    def read(script, folder):  # what the script declares
+        found = re.findall(r'param\("(\w+)", ([\d.]+), #\{ min: ([\d.]+), max: ([\d.]+)', code)
+        keys = ("default", "min", "max")
+        declared = [{"name": n, **dict(zip(keys, map(float, v)))} for n, *v in found]
+        return {"parameters": declared, "yield_mpa": YIELD}
+
+    code = script.read_text(encoding="utf-8")
+    bench.tools.read, bench.problem = read, path
+    code_, text = bench("brief")
+    assert code_ == 0 and "Fixed:" not in text
+    for said in (
+        "t (thickness of the flange): ",
+        "a (thickness of the arm): ",
+        "r (radius of the fillet in the inside corner): ",
+        "--set t=VALUE --set a=VALUE --set r=VALUE",
+        "Attempts left: 15 of 15",
+    ):
+        assert said in text
+    assert text.count("8 mm if you leave it out") == 2 and "3 mm if you leave it out" in text
+    settings = ("--set", "a=9", "--set", "t=7", "--set", "r=4")
+    assert "t = 7 mm, a = 9 mm, r = 4 mm" in bench("try", *settings)[1]
+    assert bench.tools.calls == [({"t": 7, "a": 9, "r": 4}, 2, 300)]
+
+
 # --- a solve ------------------------------------------------------------------------------
 
 
@@ -1012,3 +1048,20 @@ def test_mass_agrees_with_a_solve(bench):
     assert solve["row"]["failed_checks"] == []
     assert alone["mass_g"] == pytest.approx(solve["row"]["mass_g"], abs=1e-6)
     assert alone["mass_g"] == pytest.approx(87.84, abs=0.005)
+
+
+def test_equal_thicknesses_are_the_first_bracket(tmp_path):
+    """l_bracket_two.rhai with t = a is l_bracket.rhai, with the face names the loop uses."""
+    pytest.importorskip("OCP")
+    pytest.importorskip("puzzle")
+    if shutil.which("cargo") is None:
+        pytest.skip("cargo is not on the PATH")
+    tools, masses = attempt.Tools(sweep.build_program()), []
+    two = sweep.REPO / "examples" / "l_bracket_two.rhai"
+    for script, values in ((sweep.SCRIPT, {}), (two, {"a": 9.5})):
+        folder = tmp_path / script.stem
+        masses.append(tools.mass(script, {"t": 9.5, "r": 5.0} | values, folder))
+    assert masses[0] == pytest.approx(masses[1], rel=1e-9)
+    faces = json.loads((folder / "package" / "names.json").read_text(encoding="utf-8"))["faces"]
+    named = {name for face in faces for name in face["names"]}
+    assert {sweep.FIXED, sweep.LOADED, sweep.FILLET, *sweep.SCREW_WALLS} <= named

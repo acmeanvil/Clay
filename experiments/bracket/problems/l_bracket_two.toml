@@ -1,0 +1,38 @@
+# A design problem for ../attempt.py: the bracket of l_bracket_300n.toml with a thickness for
+# each leg. Sizes are in mm. Everything here is fixed for a run.
+
+brief = """
+Design an L-shaped wall bracket in aluminium 6061-T6. A flange 60 mm tall and 30 mm wide is
+held against a wall by two M5 steel screws, and an arm of the same width reaches 80 mm out
+from the wall. A load presses down on the end of the arm. The flange and the arm may differ
+in thickness, and a fillet rounds the inside corner between them. The outside sizes and the
+screws' places are fixed. Make the bracket as light as you can while it stays stiff enough
+and strong enough.
+"""
+
+script = "../../../examples/l_bracket_two.rhai"  # from this file's folder
+force_down_n = 300.0  # in all, spread over the arm's end face
+deflection_limit_mm = 1.2  # the largest downward deflection of that face
+safety_factor = 2.0  # on yield, for the judged stresses
+mesh_mm = 2.0  # for attempts; the fillet is meshed at half of it
+confirm_mesh_mm = [1.4, 1.0]  # for `confirm`, the finest last
+max_attempts = 15
+
+# One table for each parameter that may change; the script's others keep their defaults.
+[parameters.t]
+what = "thickness of the flange"
+min = 5.0  # thinner ones solve slowly
+max = 12.0
+step = 0.25
+
+[parameters.a]
+what = "thickness of the arm"
+min = 5.0
+max = 12.0
+step = 0.25
+
+[parameters.r]
+what = "radius of the fillet in the inside corner"
+min = 1.0
+max = 8.0
+step = 1.0
