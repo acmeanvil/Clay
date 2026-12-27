@@ -308,10 +308,13 @@ def build_program() -> Path:
     command = ["cargo", "build", "--release", "--offline", "-p", "clay-core"]
     command += ["--example", "package", "--message-format=json-render-diagnostics"]
     try:
-        done = subprocess.run(command, cwd=REPO, stdout=subprocess.PIPE, encoding="utf-8")
+        done = subprocess.run(
+            command, cwd=REPO, capture_output=True, encoding="utf-8", errors="replace"
+        )
     except FileNotFoundError:
         raise SweepError("cargo is not on the PATH; build `package` and give --program") from None
     if done.returncode:
+        print(done.stderr, file=sys.stderr, end="", flush=True)
         raise SweepError("cargo could not build the package example")
     for line in done.stdout.splitlines():
         message = json.loads(line) if line.startswith("{") else {}

@@ -478,7 +478,6 @@ def solve(
     else:
         on_part = _read_forces(package, run, fixed, screws)
         reaction, held_by = on_part.total(), _held_by(on_part, force, into)
-    volume = package.model[package.selections[package.body].members[0]].measure
     return {
         "displacement_mm": {
             "mean": [  # over the face's area, not its nodes
@@ -492,8 +491,7 @@ def solve(
         },
         "reaction_n": reaction,
         "balance_error": math.dist(reaction, [-f for f in force]) / size,
-        # The exact part's volume times density, as Puzzle's parts table (`_part_mass`).
-        "mass_g": volume * material.properties["density"].to_si() * 1000,
+        "mass_g": mass_g(package),
         "elements": sum(len(b.ids) for b in run.mesh.blocks if b.dim == 3),
         "solver": f"CalculiX {solver}",
         "hold": hold,
@@ -502,6 +500,14 @@ def solve(
         "stress_mpa": _stresses(package, run, fixed, loaded, fillet, force, on_part, into),
         **held_by,
     }
+
+
+def mass_g(package: Package) -> float:
+    """The part's mass, which needs no mesh: the exact part's volume times density, as
+    Puzzle's parts table (`_part_mass`)."""
+    volume = package.model[package.selections[package.body].members[0]].measure
+    material = add_library_material(Project(name="mass"), MATERIAL)
+    return volume * material.properties["density"].to_si() * 1000
 
 
 def _above_zero(what: str, value: float) -> None:

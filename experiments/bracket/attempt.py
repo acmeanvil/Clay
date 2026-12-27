@@ -1,10 +1,13 @@
 """Try a design, judge it and log it: the test bench of an agent-driven design loop.
 
     python attempt.py brief   --problem problems/l_bracket.toml --run <folder>
-    python attempt.py try     --problem ... --run ... --set t=VALUE [--note "why"]
+    python attempt.py mass    --problem ... --run ... --set t=VALUE
+    python attempt.py try     --problem ... --run ... --set t=VALUE [--note TEXT] [--retry]
+    python attempt.py check   --problem ... --run ... ATTEMPT
     python attempt.py history --problem ... --run ...
     python attempt.py submit  --problem ... --run ... ATTEMPT
     python attempt.py confirm --problem ... --run ...      (for the maintainer; minutes)
+    python attempt.py resume  --problem ... --run ...      (for the maintainer; after faults)
 
 A problem file (problems/l_bracket.toml) fixes the goal: the lowest mass within a deflection
 and a stress limit. The agent picks the values, one attempt at a time; it needs only this
@@ -13,16 +16,20 @@ Run it with Puzzle's `dev` environment, with CalculiX on PUZZLE_SOLVER_PATH.
 
 The run folder gets copies of the problem and the script, `attempts.jsonl` (one line for
 each event, only ever added to) and a folder for each solve. The log's first line has the
-copies' SHA-256, and every command checks them. Refusals of `try`, `submit` and `confirm` are
-logged, except by a folder that another command holds. That catches mistakes, not cheating: whoever
+copies' SHA-256, and every command checks them. Refusals are logged, except those of `brief`
+and `history`, and by a folder that another command holds. That catches mistakes, not cheating: whoever
 can write to the folder can change the copies, the hashes and the log together, so an agent
 whose honesty matters must not have write access to it.
+
+`try` and `check` use an attempt, also when they end in an error. A fault of the computer
+(see `fault_behind`) uses none. After FAULTS of them in a row nothing more is solved until the
+maintainer has put the computer right and run `resume`.
 
 In the log, as in sweep.json, a value the solver left out is NaN, and null is a place the
 part doesn't have. NaN is not strict JSON, so `--json` prints null and says which it is.
 
-The exit code is 0 when the command did its work (a FAIL is a result), 1 for an attempt that
-ended in an error or a design that was not confirmed, and 2 for a refusal.
+The exit code is 0 when the command did its work (a FAIL is a result), 1 for one that ended in
+an error or a fault or a design that was not confirmed, and 2 for a refusal.
 """
 
 from __future__ import annotations
@@ -35,6 +42,7 @@ import math
 import os
 import subprocess
 import sys
+import tempfile
 import time
 import tomllib
 import uuid
@@ -49,6 +57,7 @@ from sweep import SweepError, bounds, compare, judge, label, number, quantities
 LOG, LOCK, PROBLEM = "attempts.jsonl", "lock", "problem.toml"
 READING = "defaults"  # the package made to read the script's parameters
 GRID = 1e-6  # how far off its step a value may be, in mm: rounding, not a choice
+FAULTS = 3  # this many faults of the computer in a row stop the run's solves
 NUMBERS = ("force_down_n", "deflection_limit_mm", "safety_factor", "mesh_mm")
 
 
@@ -245,8 +254,40 @@ class Run:
             ended.get(e["attempt"], e | {"outcome": "interrupted"}) for e in self.of("start")
         ]
 
+    def checks(self) -> list[dict]:
+        """Every check in order, as `attempts`."""
+        ended = {e["check"]: e for e in self.of("check")}
+        return [
+            ended.get(e["check"], e | {"outcome": "interrupted"}) for e in self.of("check_start")
+        ]
+
     def left(self) -> int:
-        return max(0, self.problem["max_attempts"] - len(self.of("start")))
+        solves = [*self.attempts(), *self.checks()]
+        used = sum(e["outcome"] != "fault" for e in solves)
+        return max(0, self.problem["max_attempts"] - used)
+
+    def faults_in_a_row(self) -> int:
+        """How many of the last solves were faults, since the maintainer's last `resume`."""
+        count = 0
+        for e in self.events:
+            if e["event"] == "resume":
+                count = 0
+            elif e["event"] in ("try", "check"):
+                count = count + 1 if e["outcome"] == "fault" else 0
+        return count
+
+    def refuse_if_closed(self) -> None:
+        if self.submitted():
+            raise Refusal(f"attempt {self.submitted()['attempt']} is submitted: this run is closed")
+
+    def passing(self, number_: int) -> dict:
+        """The attempt with this number, refused if it isn't a pass."""
+        found = next((a for a in self.attempts() if a["attempt"] == number_), None)
+        if found is None:
+            raise Refusal(f"there is no attempt {number_}")
+        if found["outcome"] != "pass":
+            raise Refusal(f"attempt {number_} is not a pass: {found['outcome']}")
+        return found
 
     def lightest(self, besides: int | None = None) -> dict | None:
         """The lightest passing attempt; the first of two as light."""
@@ -269,6 +310,7 @@ def begin(folder: Path, given: bytes, source: Path, tools) -> None:
     others = sorted(p.name for p in folder.iterdir() if p.name not in ours)
     if others:
         raise Refusal(f"{folder} has no {LOG} but isn't empty ({others[0]}); use a new folder")
+    try_temporary_folder()
     code = script.read_bytes()
     (folder / PROBLEM).write_bytes(given)
     (folder / script.name).write_bytes(code)
@@ -313,11 +355,48 @@ def output_to(path: Path) -> Iterator[None]:
             os.close(copy)
 
 
+def try_temporary_folder() -> None:
+    """Refuse if Python can't use a temporary folder: Puzzle needs one for every design."""
+    try:
+        with tempfile.TemporaryDirectory(prefix="clay-") as folder:
+            path = Path(folder) / "file.txt"
+            path.write_text("clay", encoding="utf-8")
+            path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise Refusal(
+            "Python can't make and use a temporary folder on this computer, which every solve "
+            f"needs. Tell the maintainer: {type(exc).__name__}: {exc}"
+        ) from None
+
+
+def fault_behind(exc: BaseException) -> BaseException | None:
+    """What shows that the computer is at fault, not the design: the system refused something
+    or memory ran out, in this error or one behind it. None if nothing does.
+
+    A missing file is not a fault: it is what a failed solve leaves ("CalculiX wrote no
+    results" is a FileNotFoundError). Nor is running out of time."""
+    behind, seen = [exc], set()
+    while behind:
+        e = behind.pop()
+        if e is None or id(e) in seen:
+            continue
+        seen.add(id(e))
+        if isinstance(e, (OSError, MemoryError)):
+            if not isinstance(e, (FileNotFoundError, TimeoutError)):
+                return e
+        behind += [e.__cause__, e.__context__]
+    return None
+
+
 class Tools:
-    """Clay, Puzzle and CalculiX. The tests pass a stand-in with the same three methods."""
+    """Clay, Puzzle and CalculiX. The tests pass a stand-in with the same four methods:
+    `ready`, `read`, `mass` and `solve`."""
 
     def __init__(self, program: Path | None) -> None:
         self.program = program
+
+    def build(self) -> None:
+        self.program = (self.program or sweep.build_program()).resolve()
 
     def ready(self) -> None:
         """Everything a solve needs, checked before an attempt is used."""
@@ -325,11 +404,11 @@ class Tools:
 
         if not runtime_for("calculix").available("ccx"):
             raise Refusal("CalculiX is not on PUZZLE_SOLVER_PATH")
-        self.program = (self.program or sweep.build_program()).resolve()
+        self.build()
 
     def read(self, script: Path, folder: Path) -> dict:
         """The script's parameters, the material's yield, and the versions in use."""
-        self.program = (self.program or sweep.build_program()).resolve()
+        self.build()
         with output_to(folder / "output.txt"):
             sweep.run([self.program, script, folder])
             from load import MATERIAL, Project, add_library_material
@@ -343,19 +422,33 @@ class Tools:
             "versions": versions,
         }
 
+    def package(self, script: Path, values: dict, made: Path):
+        """One design's package, loaded; built first unless `made` has it already."""
+        from load import load_package
+
+        if not (made / "design.json").is_file():  # it is written last
+            sets = [s for n, v in values.items() for s in ("--set", f"{n}={label(v)}")]
+            sweep.run([self.program, script, made, *sets])
+            writer = HERE.parent / "brep" / "package.py"
+            sweep.run([sys.executable, writer, made, "--name", script.stem])
+        return load_package(made)
+
+    def mass(self, script: Path, values: dict, folder: Path) -> float:
+        """One design's mass in g, from its package as in a solve, without solving it."""
+        self.build()
+        with output_to(folder / "output.txt"):
+            from load import mass_g
+
+            return mass_g(self.package(script, values, folder / "package"))
+
     def solve(self, script: Path, values: dict, mesh: float, folder: Path, down_n: float):
         """Package and solve one design; its row, as the sweep's. `values` has every
         parameter of the script."""
         with output_to(folder / "output.txt"):
-            from load import MM, load_package
+            from load import MM
 
             made = folder / "package"
-            if not (made / "design.json").is_file():  # `confirm` solves one package twice
-                sets = [s for n, v in values.items() for s in ("--set", f"{n}={label(v)}")]
-                sweep.run([self.program, script, made, *sets])
-                writer = HERE.parent / "brep" / "package.py"
-                sweep.run([sys.executable, writer, made, "--name", script.stem])
-            package = load_package(made)
+            package = self.package(script, values, made)  # `confirm` solves one twice
             names = json.loads((made / "names.json").read_text(encoding="utf-8"))["faces"]
             clay = json.loads((made / "clay.json").read_text(encoding="utf-8"))["volume_mm3"]
             faces = [s for s in package.selections.values() if s.entity == "face"]
@@ -372,9 +465,19 @@ class Tools:
             return sweep.solve_package(package, about, values[PARAMETER], mesh, work, force)
 
 
-def solved(run: Run, tools, values: dict, mesh: float, folder: Path) -> tuple[dict, str | None]:
-    """A row, and why it can't be trusted (None if it can). Whatever goes wrong in a solve is
-    an answer to log, not a crash."""
+def prepare(run: Run, tools) -> None:
+    """Refuse a solve that can't be done now, before an attempt is used."""
+    if run.faults_in_a_row() >= FAULTS:
+        raise Refusal(STOPPED)
+    try_temporary_folder()
+    tools.ready()
+
+
+def solved(
+    run: Run, tools, values: dict, mesh: float, folder: Path
+) -> tuple[dict, str | None, str | None]:
+    """A row, why it can't be trusted, and whether that is an "error" or a "fault" (both None
+    if it can). Whatever goes wrong in a solve is an answer to log, not a crash."""
     row = {}
     everything = run.about["defaults"] | values
     try:
@@ -383,9 +486,17 @@ def solved(run: Run, tools, values: dict, mesh: float, folder: Path) -> tuple[di
         bad = row["failed_checks"]
         if not number(row.get("mass_g")) > 0 or not math.isfinite(row["mass_g"]):
             bad = [*bad, "there is no mass"]
-        return row, f"check failed: {'; '.join(bad)}" if bad else None
+        return (row, f"check failed: {'; '.join(bad)}", "error") if bad else (row, None, None)
     except Exception as exc:  # Puzzle, Gmsh and OCCT each raise their own kinds
-        return row, f"{type(exc).__name__}: {exc}"
+        return row, *blame(exc)
+
+
+def blame(exc: Exception) -> tuple[str, str]:
+    """What went wrong, and whether it is a "fault" or an "error"."""
+    why, fault = f"{type(exc).__name__}: {exc}", fault_behind(exc)
+    if fault is not None and fault is not exc:
+        why = f"{type(fault).__name__}: {fault}, behind {why}"
+    return why, "error" if fault is None else "fault"
 
 
 # --- judging ------------------------------------------------------------------------------
@@ -418,6 +529,18 @@ def verdict(row: dict, problem: dict) -> dict:
     return said
 
 
+def on_both(coarse: dict, fine: dict, problem: dict) -> dict:
+    """`compare`'s answer for two meshes, with the values it is about."""
+    limits = problem["deflection_limit_mm"], problem["safety_factor"]
+    low, high, most = quantities(coarse), quantities(fine), bounds(fine, *limits)
+    out = {}
+    for name, c in compare(coarse, fine, *limits).items():
+        a, b = low.get(name, math.nan), high.get(name, math.nan)
+        out[name] = {"coarse": a, "fine": b, "with_change": b + abs(b - a), **c}
+        out[name] |= {"limit": most[name], "unit": "mm" if name == "deflection" else "MPa"}
+    return out
+
+
 def highest(values: dict, row: dict) -> dict | None:
     """The highest judged stress and where it is. The solve gives only the body's place; the
     fillet is part of the body, so an equal stress there is the same point."""
@@ -432,6 +555,12 @@ def highest(values: dict, row: dict) -> dict | None:
 # --- what is printed ----------------------------------------------------------------------
 
 
+STOPPED = (
+    f"{FAULTS} faults of the computer in a row. It needs the maintainer's attention, and "
+    "nothing more is solved until it has had it. Stop here and tell the maintainer"
+)
+
+
 def said(values: dict) -> str:
     return ", ".join(f"{name} = {label(value)} mm" for name, value in values.items())
 
@@ -441,21 +570,24 @@ def one_line(text: str, most: int = 300) -> str:
     return text if len(text) <= most else text[: most - 3] + "..."
 
 
-def against(attempt: dict, other: dict | None) -> str:
-    """An attempt's mass against the lightest of the other passes."""
-    mass, passed = attempt["row"]["mass_g"], attempt["outcome"] == "pass"
+def against(mass: float, passed: bool, other: dict | None) -> str:
+    """A design's mass against the lightest of the other passes."""
     if other is None:
         return "the first pass" if passed else "no pass so far to compare it with"
     best = other["row"]["mass_g"]
     off = mass - best
-    who = f"attempt {other['attempt']}, {best:.1f} g"
+    who = f"attempt {other['attempt']}, {best:.2f} g"
     if off == 0:
         return f"the same as the lightest other pass, {who}"
     way = "heavier" if off > 0 else "lighter"
-    by = f"{abs(off):.1f} g ({100 * abs(off) / best:.1f}%) {way} than"
+    by = f"{abs(off):.2f} g ({100 * abs(off) / best:.1f}%) {way} than"
     if passed and off < 0:
         return f"the lightest pass so far, {by} {who}"
     return f"{by} the lightest {'other ' if passed else ''}pass, {who}"
+
+
+def amount(value: float, unit: str) -> str:
+    return f"{value:.{4 if unit == 'mm' else 1}f} {unit}"
 
 
 def requirement(name: str, r: dict) -> str:
@@ -465,7 +597,7 @@ def requirement(name: str, r: dict) -> str:
         return f"  {SAID[name]}: not checked (this part has no such place); limit {limit}"
     if r["value"] is None:
         return f"  {SAID[name]}: FAIL, the solve gave no value; limit {limit}"
-    value = f"{r['value']:.{4 if r['unit'] == 'mm' else 1}f} {r['unit']}"
+    value = amount(r["value"], r["unit"])
     share = "" if r["share"] is None else f", {100 * r['share']:.1f}% of it"
     return f"  {SAID[name]}: {r['status']}, {value}; limit {limit}{share}"
 
@@ -481,11 +613,17 @@ def show_attempt(attempt: dict, run: Run) -> list[str]:
     lines = [f"Attempt {number_}: {said(attempt['values'])}"]
     last = f"Attempts left: {left} of {run.problem['max_attempts']}"
     if attempt["outcome"] == "error":
-        return [*lines, f"ERROR, not a pass: {one_line(attempt['reason'])}", last]
+        lines.append(f"ERROR, not a pass: {one_line(attempt['reason'])}")
+        again = "These values give this error again, free. --retry solves them again, and uses "
+        return [*lines, again + "another attempt", last]
+    if attempt["outcome"] == "fault":
+        lines.append(f"FAULT of the computer, not of the design: {one_line(attempt['reason'])}")
+        return [*lines, after_fault(run, "try the same values"), last]
     judged = attempt["verdict"]
     lines.append(attempt["outcome"].upper() + unchecked(judged))
-    mass = f"{attempt['row']['mass_g']:.1f} g"
-    lines.append(f"Mass: {mass}, {against(attempt, run.lightest(besides=number_))}")
+    mass, passed = attempt["row"]["mass_g"], attempt["outcome"] == "pass"
+    than = against(mass, passed, run.lightest(besides=number_))
+    lines.append(f"Mass: {mass:.2f} g, {than}")
     lines += [requirement(name, r) for name, r in judged["requirements"].items()]
     top = judged["highest_stress"]
     if top:
@@ -497,33 +635,119 @@ def show_attempt(attempt: dict, run: Run) -> list[str]:
         lines.append(f"Highest judged stress: {where}")
     share = judged["requirements"][judged["governs"]]["share"]
     at = "which has no value" if share is None else f"at {100 * share:.1f}% of its limit"
+    if passed:
+        at += f", a margin of {100 * (1 - share):.2f}%"
     lines.append(f"Governs: {SAID[judged['governs']]}, {at}")
+    if passed and share > 0.99:
+        lines.append(f"WARNING: under 1% margin. A finer mesh may use it up: check {number_} tells")
     return [*lines, last]
 
 
+def after_fault(run: Run, again: str) -> str:
+    if run.faults_in_a_row() >= FAULTS:
+        return f"It used no attempt. {STOPPED}"
+    return f"It used no attempt. You can {again} again"
+
+
+def change_of(c: dict) -> str:
+    return f"{100 * c['change']:.2g}%" if math.isfinite(c["change"]) else "unknown"
+
+
+def show_check(check: dict, run: Run) -> list[str]:
+    problem, fine = run.problem, label(check["mesh_mm"])
+    coarse = label(problem["mesh_mm"])
+    lines = [f"Check of attempt {check['attempt']}, {said(check['values'])}, on a {fine} mm mesh"]
+    last = f"Attempts left: {run.left()} of {problem['max_attempts']}"
+    if check["outcome"] == "error":
+        lines.append(f"ERROR, so it says nothing: {one_line(check['reason'])}")
+        return [*lines, "It used an attempt. The attempt it checks stays a pass", last]
+    if check["outcome"] == "fault":
+        lines.append(f"FAULT of the computer, not of the design: {one_line(check['reason'])}")
+        return [*lines, after_fault(run, "check it"), last]
+    if check["outcome"] == "holds":
+        lines.append("HOLDS: each limit is kept with the change between the meshes added")
+    else:
+        lines.append("DOES NOT HOLD with the change between the meshes added")
+    for name in SAID:
+        c = check["compared"].get(name)
+        if c is None:
+            lines.append(f"  {SAID[name]}: not checked (this part has no such place)")
+            continue
+        if math.isnan(c["coarse"]) or math.isnan(c["fine"]):
+            lines.append(f"  {SAID[name]}: FAIL, a solve gave no value")
+            continue
+        low, high, most = (amount(c[k], c["unit"]) for k in ("coarse", "fine", "with_change"))
+        settled = "" if c["converged"] else f" (FAIL: must be under {100 * c['tolerance']:g}%)"
+        kept = "within" if c["within"] else "FAIL: over"
+        lines.append(
+            f"  {SAID[name]}: {low} at {coarse} mm, {high} at {fine} mm, change "
+            f"{change_of(c)}{settled}; with it added {most}, {kept} the limit of "
+            f"{c['limit']:g} {c['unit']}"
+        )
+    sizes = " and ".join(map(label, problem["confirm_mesh_mm"]))
+    lines.append(
+        "This is an indication. After you submit, `confirm`, which the maintainer runs, compares "
+        f"two finer meshes ({sizes} mm) and decides"
+    )
+    return [*lines, last]
+
+
+def solve_line(a: dict) -> str:
+    """The values of a solved attempt, for a row of the history."""
+    judged = a["verdict"]
+    asked, top = judged["requirements"], judged["highest_stress"]
+    down = asked["deflection"]["value"]
+    share = asked[judged["governs"]]["share"]
+    use = "no value" if share is None else f"{100 * share:.1f}% of its limit"
+    moved = "no deflection" if down is None else f"{down:.4f} mm down"
+    stress = f"{asked[top['where']]['value']:.1f} MPa" if top else "no stress"
+    line = f"  {a['row']['mass_g']:.2f} g  {moved}  {stress}"
+    return f"{line}  {SAID[judged['governs']]} governs, {use}{unchecked(judged)}"
+
+
+def check_line(c: dict) -> str:
+    """One check, for a row under its attempt in the history."""
+    line = f"       check on a {label(c['mesh_mm'])} mm mesh: "
+    if c["outcome"] not in ("holds", "fails"):
+        free = " (free)" if c["outcome"] == "fault" else ""
+        reason = f": {one_line(c['reason'], 100)}" if c.get("reason") else ""
+        return f"{line}{c['outcome']}{free}{reason}"
+    line += "holds" if c["outcome"] == "holds" else "does not hold"
+    changes = (f"{SAID[n]} {change_of(v)}" for n, v in c["compared"].items())
+    return f"{line}; changes: {', '.join(changes)}"
+
+
 def show_history(run: Run, busy: bool) -> list[str]:
-    lines = []
+    lines, checks = [], run.checks()
+    last = next((e for e in reversed(run.events) if e["event"] in ("start", "check_start")), {})
+    running = "  (or still running: another command holds this run)"
     for a in run.attempts():
         line = f"{a['attempt']:3d}  {a['outcome']:11}  {said(a['values'])}"
         if a["outcome"] in ("pass", "fail"):
-            judged = a["verdict"]
-            share = judged["requirements"][judged["governs"]]["share"]
-            use = "no value" if share is None else f"{100 * share:.1f}% of its limit"
-            line += f"  {a['row']['mass_g']:.1f} g  {SAID[judged['governs']]} governs, {use}"
-            line += unchecked(judged)
+            line += solve_line(a)
         elif a["outcome"] == "error":
             line += f"  {one_line(a['reason'], 100)}"
-        elif busy and a["attempt"] == len(run.of("start")):
-            line += "  (or still running: another command holds this run)"
+        elif a["outcome"] == "fault":
+            line += f"  free, a fault of the computer: {one_line(a['reason'], 100)}"
+        elif busy and last["event"] == "start" and a["attempt"] == last["attempt"]:
+            line += running
         lines.append(line + (f"  note: {one_line(a['note'], 100)}" if a.get("note") else ""))
+        for c in checks:
+            if c["attempt"] == a["attempt"]:
+                now_ = busy and last["event"] == "check_start" and c["check"] == last["check"]
+                lines.append(check_line(c) + running * (now_ and c["outcome"] == "interrupted"))
+    if lines:
+        lines.insert(0, "Mass, deflection and the highest judged stress of each solved attempt:")
     best = run.lightest()
     lines.append(
         f"Lightest pass: attempt {best['attempt']}, {said(best['values'])}, "
-        f"{best['row']['mass_g']:.1f} g{unchecked(best['verdict'])}"
+        f"{best['row']['mass_g']:.2f} g{unchecked(best['verdict'])}"
         if best
         else "Lightest pass: none so far"
     )
     lines.append(f"Attempts left: {run.left()} of {run.problem['max_attempts']}")
+    if run.faults_in_a_row() >= FAULTS:
+        lines.append(f"Stopped: {STOPPED}")
     if run.submitted():
         lines.append(f"Submitted: attempt {run.submitted()['attempt']}. This run is closed")
     if run.unreadable:
@@ -554,28 +778,14 @@ def show_brief(run: Run, args: argparse.Namespace) -> list[str]:
         f"  fillet, body and net section stress: each at most {strength / factor:g} MPa "
         f"(yield, {strength:g} MPa, over a safety factor of {factor:g})",
         "The net section is the flange's cross-section at the screw holes. The body is all but "
-        f"what is within {hole:g} mm of a screw hole's axis or {wall:g} mm of the wall.",
+        f"what is within {hole:g} mm of a screw hole's axis or {wall:g} mm of the wall. It "
+        "includes the fillet, so the fillet and body stresses are often equal: the highest "
+        "stress in the body is then on the fillet.",
         "",
-        f"Attempts left: {run.left()} of {problem['max_attempts']}. Each new design you try "
-        "uses one, also if its solve ends in an error or is interrupted. Values that already "
-        "have a result give it again, free. A refused command uses none.",
+        f"Attempts left: {run.left()} of {problem['max_attempts']}.",
+        *show_costs(problem, args.as_tools),
         "",
-        "Commands (a try takes from half a minute to a few minutes; wait for it to end):",
-    ]
-    shared = ["--problem", args.problem.resolve(), "--run", args.run.resolve()]
-    if args.program:
-        shared += ["--program", args.program.resolve()]
-    usage = " ".join(f"--set {n}=VALUE" for n in problem["parameters"])
-    for command, rest, what in (
-        ("try", f'{usage} --note "why"', "build, solve and judge one design"),
-        ("history", "", "every attempt so far"),
-        ("submit", "ATTEMPT", "your final answer, the number of a passing attempt"),
-    ):
-        start = [sys.executable, Path(__file__).resolve(), command, *shared]
-        whole = f"{subprocess.list2cmdline(map(str, start))} {rest}"
-        lines += [f"  {command}: {what}", f"    {whole.rstrip()}"]
-    lines += [
-        "Add --json to any of these for the same as JSON.",
+        *(show_tools(problem) if args.as_tools else show_commands(problem, args)),
         "",
         "You can submit once, and that closes the run. The submitted design is then solved on "
         f"two finer meshes: between them its deflection must change by less than "
@@ -585,6 +795,77 @@ def show_brief(run: Run, args: argparse.Namespace) -> list[str]:
     if run.submitted():
         lines += ["", f"Attempt {run.submitted()['attempt']} is submitted: this run is closed."]
     return lines
+
+
+def show_costs(problem: dict, as_tools: bool) -> list[str]:
+    """What each step costs, for the brief."""
+    design = "try_design" if as_tools else "try"
+    retry = f"{design} with retry" if as_tools else "--retry"
+    meshes = f"{label(problem['confirm_mesh_mm'][0])} mm instead of {label(problem['mesh_mm'])} mm"
+    return [
+        f"  {design} uses one for each new design, also if it ends in an error or is "
+        "interrupted. Values that already have a result give it again, free.",
+        f"  An error is kept: the same values give it again, free. {retry} solves them again "
+        "and uses another attempt.",
+        "  A fault of the computer, not of the design, is free: try the same values again. "
+        f"After {FAULTS} in a row nothing more is solved: stop, and tell the maintainer.",
+        "  mass is free. It gives a design's exact mass without solving it, and says nothing "
+        "about whether the design passes.",
+        "  check uses one. It solves a passing attempt again on a finer mesh "
+        f"({meshes}), and shows how much each value changes and whether each limit still "
+        "holds with the change added. That is an indication, not the final test. The attempt "
+        "stays a pass whatever it says. Asking again is free.",
+        "  Anything refused is free.",
+    ]
+
+
+DOES = {
+    "brief": "this text, with the attempts left",
+    "mass": "one design's mass, without a solve",
+    "try": "build, solve and judge one design",
+    "check": "a passing attempt again on a finer mesh",
+    "history": "every attempt and check so far",
+    "submit": "your final answer, the number of a passing attempt",
+}
+WAIT = "(a try takes from half a minute to a few minutes, a check longer; wait for it to end):"
+
+
+def show_tools(problem: dict) -> list[str]:
+    """The brief's list of tools, for an agent that has no command line."""
+    names = " and ".join(problem["parameters"])
+    values = f"Give the values of {names}; one you leave out keeps its default"
+    takes = {"mass": values, "try": f"{values}. Add a note that says why"}
+    takes |= dict.fromkeys(("check", "submit"), "Give the attempt's number")
+    lines = [f"Tools {WAIT}"]
+    for name, what in DOES.items():
+        tool = "try_design" if name == "try" else name
+        lines.append(f"  {tool}: {what}." + (f" {takes[name]}." if name in takes else ""))
+    return lines
+
+
+def show_commands(problem: dict, args: argparse.Namespace) -> list[str]:
+    """The brief's list of command lines."""
+    lines = [f"Commands {WAIT}"]
+    shared = ["--problem", args.problem.resolve(), "--run", args.run.resolve()]
+    if args.program:
+        shared += ["--program", args.program.resolve()]
+    usage = " ".join(f"--set {n}=VALUE" for n in problem["parameters"])
+    for command, rest in (
+        ("mass", usage),
+        ("try", f'{usage} --note "why"'),
+        ("check", "ATTEMPT"),
+        ("history", ""),
+        ("submit", "ATTEMPT"),
+    ):
+        start = [sys.executable, Path(__file__).resolve(), command, *shared]
+        whole = f"{subprocess.list2cmdline(map(str, start))} {rest}"
+        lines += [f"  {command}: {DOES[command]}", f"    {whole.rstrip()}"]
+    return [
+        *lines,
+        "Add --json to any of these for the same as JSON.",
+        "They need the environment that this brief was run in: the same PATH, "
+        "PUZZLE_SOLVER_PATH and other variables.",
+    ]
 
 
 def strict(value):
@@ -612,38 +893,117 @@ def answer_attempt(attempt: dict, run: Run, repeat: bool) -> Answer:
         "attempts_left": run.left(),
         "lightest_pass": best and {"attempt": best["attempt"], "mass_g": best["row"]["mass_g"]},
     }
-    return int(attempt["outcome"] == "error"), lines, data
+    return int(attempt["outcome"] in ("error", "fault")), lines, data
+
+
+def refuse_if_none_left(run: Run) -> None:
+    if not run.left():
+        raise Refusal(f"no attempts left: all {run.problem['max_attempts']} are used")
 
 
 def do_try(run: Run, args: argparse.Namespace, tools) -> Answer:
-    if run.submitted():
-        raise Refusal(f"attempt {run.submitted()['attempt']} is submitted: this run is closed")
+    run.refuse_if_closed()
     values = chosen(args.set, run.problem, run.about["defaults"])
-    for attempt in run.attempts():
-        # An interrupted one has no result to give, so it is tried again as a new attempt.
-        if attempt["values"] == values and attempt["outcome"] != "interrupted":
-            run.add("repeat", attempt=attempt["attempt"], values=values, note=args.note)
-            return answer_attempt(attempt, run, repeat=True)
-    if not run.left():
-        raise Refusal(f"no attempts left: all {run.problem['max_attempts']} are used")
-    tools.ready()
+    before = next((a for a in reversed(run.attempts()) if a["values"] == values), None)
+    # An interrupted one or a fault has no result to give, so it is tried again as a new attempt.
+    if before and before["outcome"] not in ("interrupted", "fault"):
+        if not args.retry:
+            run.add("repeat", attempt=before["attempt"], values=values, note=args.note)
+            return answer_attempt(before, run, repeat=True)
+        if before["outcome"] != "error":
+            what = f"attempt {before['attempt']} of these values is a {before['outcome']}"
+            raise Refusal(f"{what}: --retry is only for one that ended in an error")
+    refuse_if_none_left(run)
+    prepare(run, tools)
     count = 1 + max((e["attempt"] for e in run.of("start")), default=0)
     about = {"attempt": count, "values": values, "note": args.note}
     run.add("start", **about)  # before solving, so an interrupted attempt is in the log
     start = time.perf_counter()
     folder = run.folder / "attempts" / f"{count:02d}"
-    row, wrong = solved(run, tools, values, run.problem["mesh_mm"], folder)
+    row, wrong, kind = solved(run, tools, values, run.problem["mesh_mm"], folder)
     judged = None if wrong else verdict(row, run.problem)
-    outcome = "error" if wrong else "pass" if judged["passes"] else "fail"
+    outcome = kind if wrong else "pass" if judged["passes"] else "fail"
     about |= {"outcome": outcome, "reason": wrong, "verdict": judged, "row": row}
     attempt = run.add("try", **about, seconds=round(time.perf_counter() - start, 2))
     return answer_attempt(attempt, run, repeat=False)
+
+
+def do_mass(run: Run, args: argparse.Namespace, tools) -> Answer:
+    """A design's mass, as a solve would log it. It uses no attempt."""
+    run.refuse_if_closed()
+    values = chosen(args.set, run.problem, run.about["defaults"])
+    about = {"values": values, "outcome": "ok", "reason": None, "mass_g": None, "attempt": None}
+    same = (a for a in run.attempts() if a["values"] == values)
+    known = next((a for a in same if a["outcome"] in ("pass", "fail")), None)
+    start = time.perf_counter()
+    if known:
+        about |= {"mass_g": known["row"]["mass_g"], "attempt": known["attempt"]}
+    else:
+        try_temporary_folder()
+        # Named by its values: a package left half made by an interruption is made again.
+        folder = run.folder / "mass" / "_".join(f"{n}_{label(v)}" for n, v in values.items())
+        try:
+            mass = tools.mass(run.script, run.about["defaults"] | values, folder)
+            if not (math.isfinite(number(mass)) and mass > 0):
+                raise SweepError("there is no mass")
+            about["mass_g"] = mass
+        except Exception as exc:  # as in `solved`
+            about["reason"], about["outcome"] = blame(exc)
+    entry = run.add("mass", **about, seconds=round(time.perf_counter() - start, 2))
+    data = entry | {"attempts_left": run.left()}
+    if entry["outcome"] != "ok":
+        what = "a fault of the computer" if entry["outcome"] == "fault" else "an error"
+        line = f"No mass for {said(values)}, {what}: {one_line(entry['reason'])}"
+        return 1, [line, "No attempt used"], data
+    lines = [f"Mass of {said(values)}: {entry['mass_g']:.2f} g (no attempt used)"]
+    if known:
+        lines[0] += f", from attempt {known['attempt']}, a {known['outcome']}"
+    best = run.lightest()
+    if best and best["values"] != values:
+        lines.append(f"It is {against(entry['mass_g'], False, best)}")
+    lines.append("A mass says nothing about whether the design passes: only a try does")
+    return 0, lines, data
+
+
+def do_check(run: Run, args: argparse.Namespace, tools) -> Answer:
+    """Solve a passing attempt again on the first of the finer meshes, and compare."""
+    run.refuse_if_closed()
+    found = run.passing(args.attempt)
+    before = [c for c in run.checks() if c["attempt"] == args.attempt]
+    if before and before[-1]["outcome"] not in ("interrupted", "fault"):
+        run.add("check_repeat", check=before[-1]["check"], attempt=args.attempt)
+        return answer_check(before[-1], run, repeat=True)
+    refuse_if_none_left(run)
+    prepare(run, tools)
+    count = 1 + max((e["check"] for e in run.of("check_start")), default=0)
+    mesh = run.problem["confirm_mesh_mm"][0]
+    about = {"check": count, "attempt": args.attempt, "values": found["values"], "mesh_mm": mesh}
+    run.add("check_start", **about)  # before solving, as `try`
+    start = time.perf_counter()
+    folder = run.folder / "checks" / f"{count:02d}"
+    row, wrong, kind = solved(run, tools, found["values"], mesh, folder)
+    compared = {} if wrong else on_both(found["row"], row, run.problem)
+    holds = all(c["converged"] and c["within"] for c in compared.values())
+    outcome = kind if wrong else "holds" if holds else "fails"
+    about |= {"outcome": outcome, "reason": wrong, "compared": compared, "row": row}
+    check = run.add("check", **about, seconds=round(time.perf_counter() - start, 2))
+    return answer_check(check, run, repeat=False)
+
+
+def answer_check(check: dict, run: Run, repeat: bool) -> Answer:
+    lines = show_check(check, run)
+    if repeat:
+        lines[0] += " (already checked: the logged result again, free)"
+    data = check | {"repeat": repeat, "attempts_left": run.left()}
+    return int(check["outcome"] in ("error", "fault")), lines, data
 
 
 def do_history(run: Run, args: argparse.Namespace, tools) -> Answer:
     best, sent = run.lightest(), run.submitted()
     data = {
         "attempts": run.attempts(),
+        "checks": run.checks(),
+        "faults_in_a_row": run.faults_in_a_row(),
         "lightest_pass": best and best["attempt"],
         "attempts_left": run.left(),
         "submitted": sent and sent["attempt"],
@@ -660,15 +1020,28 @@ def do_brief(run: Run, args: argparse.Namespace, tools) -> Answer:
 def do_submit(run: Run, args: argparse.Namespace, tools) -> Answer:
     if run.submitted():
         raise Refusal(f"attempt {run.submitted()['attempt']} is already submitted")
-    found = next((a for a in run.attempts() if a["attempt"] == args.attempt), None)
-    if found is None:
-        raise Refusal(f"there is no attempt {args.attempt}")
-    if found["outcome"] != "pass":
-        raise Refusal(f"attempt {args.attempt} is not a pass: {found['outcome']}")
+    found = run.passing(args.attempt)
+    checks = [c["outcome"] for c in run.checks() if c["attempt"] == args.attempt]
+    warning = None
+    if "fails" in checks:
+        warning = "its check on a finer mesh did not hold, so it may not be confirmed"
+    elif "error" in checks:
+        warning = "its check on a finer mesh ended in an error, so nothing is known of it there"
     entry = run.add("submit", **{k: found[k] for k in ("attempt", "values", "row", "verdict")})
-    mass = f"{found['row']['mass_g']:.1f} g"
+    mass = f"{found['row']['mass_g']:.2f} g"
     line = f"Submitted attempt {args.attempt}: {said(found['values'])}, {mass}"
-    return 0, [line + unchecked(found["verdict"]), "This run is closed."], entry
+    lines = [line + unchecked(found["verdict"])]
+    lines += [f"WARNING: {warning}"] if warning else []
+    return 0, [*lines, "This run is closed."], entry | {"warning": warning}
+
+
+def do_resume(run: Run, args: argparse.Namespace, tools) -> Answer:
+    """Allow solves again, once the maintainer has seen to the computer."""
+    count = run.faults_in_a_row()
+    if count < FAULTS:
+        raise Refusal("solves are not stopped, so there is nothing to resume")
+    entry = run.add("resume", faults=count)
+    return 0, [f"Solves are allowed again, until {FAULTS} more faults in a row"], entry
 
 
 def do_confirm(run: Run, args: argparse.Namespace, tools) -> Answer:
@@ -687,7 +1060,7 @@ def do_confirm(run: Run, args: argparse.Namespace, tools) -> Answer:
     entry |= {"changes": {}, "over": []}
     limits = run.problem["deflection_limit_mm"], run.problem["safety_factor"]
     for mesh in run.problem["confirm_mesh_mm"]:
-        row, wrong = solved(run, tools, sent["values"], mesh, folder)
+        row, wrong, _ = solved(run, tools, sent["values"], mesh, folder)
         entry["rows"].append(row)
         if not wrong:
             judged = verdict(row, run.problem)["requirements"]
@@ -736,10 +1109,13 @@ def answer_confirm(entry: dict, run: Run) -> Answer:
 
 COMMANDS = {
     "brief": (do_brief, "the problem in words, and how to use the other commands"),
+    "mass": (do_mass, "one design's mass, without solving it; uses no attempt"),
     "try": (do_try, "build, solve, judge and log one design"),
+    "check": (do_check, "a passing attempt again on a finer mesh; uses an attempt"),
     "history": (do_history, "every attempt, and the lightest pass so far"),
     "submit": (do_submit, "the final answer: one passing attempt, once"),
     "confirm": (do_confirm, "for the maintainer: the submitted design on two finer meshes"),
+    "resume": (do_resume, f"for the maintainer: allow solves again after {FAULTS} faults in a row"),
 }
 
 
@@ -752,10 +1128,15 @@ def arguments(argv: Sequence[str] | None) -> argparse.Namespace:
         add("--run", type=Path, required=True, help="this run's folder; made if needed")
         add("--program", type=Path, help="Clay's package program, instead of building it")
         add("--json", action="store_true", help="print the result as JSON")
-        if name == "try":
+        if name == "brief":
+            add("--as-tools", action="store_true", help="name tools instead of command lines")
+        if name in ("mass", "try"):
             add("--set", action="append", default=[], metavar="NAME=VALUE", help="a value")
+        if name == "try":
             add("--note", default="", help="why you try this, for the log")
-        if name == "submit":
+            again = "solve values that ended in an error again, for another attempt"
+            add("--retry", action="store_true", help=again)
+        if name in ("check", "submit"):
             add("attempt", type=int, help="the number of a passing attempt")
     args = parser.parse_args(argv)
     if not args.problem.is_file():
@@ -781,7 +1162,8 @@ def perform(args: argparse.Namespace, tools) -> Answer:
             run = Run(folder, given)
             return command(run, args, tools)
         except (Refusal, SweepError) as exc:
-            asked = {k: getattr(args, k) for k in ("set", "note", "attempt") if hasattr(args, k)}
+            given_ = ("set", "note", "retry", "attempt")
+            asked = {k: getattr(args, k) for k in given_ if hasattr(args, k)}
             record(log, {"command": args.command, **asked, "reason": str(exc)})
             raise
 

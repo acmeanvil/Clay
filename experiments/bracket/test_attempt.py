@@ -48,11 +48,13 @@ class StandIn:
         r = {"name": "r", "default": 3.0, "min": 1.0, "max": 8.0, "unit": "mm"}
         return {"parameters": [t, r], "yield_mpa": YIELD}
 
+    def mass(self, script, values, folder):
+        return 10 * values["t"] + values["r"]
+
     def solve(self, script, values, mesh, folder, down_n):
         self.calls.append((dict(values), mesh, down_n))
-        t, r = values["t"], values["r"]
-        row = ROW | {"mesh_mm": mesh, "mass_g": 10 * t + r}
-        row["largest_down_mm"] = 0.4 if t >= 7 else 0.6
+        row = ROW | {"mesh_mm": mesh, "mass_g": self.mass(script, values, folder)}
+        row["largest_down_mm"] = 0.4 if values["t"] >= 7 else 0.6
         return row | self.change(values, mesh)
 
 
@@ -189,8 +191,8 @@ def test_what_a_try_prints(bench):
     lines = text.splitlines()
     assert code == 0 and len(lines) <= 12
     assert lines[:2] == ["Attempt 2: t = 6 mm", "FAIL"]
-    best = "the lightest pass, attempt 1, 83.0 g"
-    assert lines[2] == f"Mass: 63.0 g, 20.0 g (24.1%) lighter than {best}"
+    best = "the lightest pass, attempt 1, 83.00 g"
+    assert lines[2] == f"Mass: 63.00 g, 20.00 g (24.1%) lighter than {best}"
     assert "deflection: fail, 0.6000 mm; limit 0.5 mm, 120.0% of it" in text
     assert "fillet stress: pass, 60.0 MPa; limit 120.5 MPa, 49.8% of it" in text
     assert "on the fillet, at x 9.0" in text
@@ -217,12 +219,12 @@ def test_two_parameters_and_the_mass_comparison(bench):
     assert "the first pass" in bench("try", "--set", "t=8")[1]
     assert bench.tools.calls[0][0] == {"t": 8, "r": 3}
     text = bench("try", "--set", "r=5", "--set", "t=8")[1]
-    assert "Attempt 2: t = 8 mm, r = 5 mm" in text and "2.0 g (2.4%) heavier than" in text
+    assert "Attempt 2: t = 8 mm, r = 5 mm" in text and "2.00 g (2.4%) heavier than" in text
     text = bench("try", "--set", "t=7.5", "--set", "r=2")[1]
-    assert "the lightest pass so far, 6.0 g (7.2%) lighter than attempt 1, 83.0 g" in text
+    assert "the lightest pass so far, 6.00 g (7.2%) lighter than attempt 1, 83.00 g" in text
     assert "already tried" in bench("try", "--set", "t=8", "--set", "r=3")[1]
     assert bench.data("history")["lightest_pass"] == 3
-    assert "Lightest pass: attempt 3, t = 7.5 mm, r = 2 mm, 77.0 g" in bench("history")[1]
+    assert "Lightest pass: attempt 3, t = 7.5 mm, r = 2 mm, 77.00 g" in bench("history")[1]
 
 
 def test_a_lighter_failure_is_never_the_lightest_pass(bench):
@@ -324,6 +326,422 @@ def test_nothing_is_used_when_a_solve_cannot_start(bench):
     assert bench.log("start") == [] and len(bench.log("refusal")) == 1
 
 
+# --- errors, faults and retries -----------------------------------------------------------
+
+
+def raising(exc):
+    def change(values, mesh):
+        raise exc
+
+    return change
+
+
+def chained(outer, inner, how="cause"):
+    setattr(outer, f"__{how}__", inner)
+    return outer
+
+
+FULL = OSError(28, "No space left on device")
+DENIED = PermissionError(13, "Access is denied", "folder")
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        DENIED,
+        FULL,
+        MemoryError(),
+        chained(RuntimeError("outer"), DENIED),
+        chained(RuntimeError("outer"), DENIED, "context"),
+        chained(RuntimeError("outer"), chained(ValueError("middle"), FULL, "context")),
+    ],
+)
+def test_a_fault_is_free_and_the_same_values_are_solved_again(bench, exc):
+    bench.write(attempts=1)  # so also: a fault gives the last attempt back
+    going, bench.tools.change = bench.tools.change, raising(exc)
+    code, text = bench("try", "--set", "t=7")
+    assert code == 1 and "FAULT of the computer" in text and "PASS" not in text
+    assert "used no attempt" in text and "Attempts left: 1 of 1" in text
+    assert bench.log("try")[0]["outcome"] == "fault"
+    assert "fault        t = 7 mm  free" in bench("history")[1]
+    assert "not a pass: fault" in bench("submit", 1)[1]
+    bench.tools.change = going
+    code, text = bench("try", "--set", "t=7")
+    assert code == 0 and "Attempt 2: t = 7 mm\nPASS" in text and "left: 0 of 1" in text
+    assert "already tried" in bench("try", "--set", "t=7")[1]
+    assert len(bench.tools.calls) == 2
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        RuntimeError("no convergence"),
+        sweep.SweepError("package failed: PermissionError"),
+        FileNotFoundError("CalculiX wrote no results (part.frd); see the solver log"),
+        FileNotFoundError(2, "No such file", "part.dat"),
+        TimeoutError("too slow"),
+        chained(RuntimeError("meshing failed"), ValueError("bad face")),
+        chained(RuntimeError("meshing failed"), FileNotFoundError("none"), "context"),
+    ],
+)
+def test_a_designs_own_failure_is_not_a_fault(bench, exc):
+    bench.tools.change = raising(exc)
+    code, text = bench("try", "--set", "t=7")
+    assert code == 1 and "ERROR, not a pass" in text and "--retry" in text
+    assert bench.data("history")["attempts_left"] == 11
+    assert "already tried" in bench("try", "--set", "t=7")[1] and len(bench.tools.calls) == 1
+
+
+def test_an_error_that_goes_round_in_a_circle_ends():
+    a, b = RuntimeError("a"), RuntimeError("b")
+    a.__context__, b.__cause__ = b, a
+    assert attempt.fault_behind(a) is None
+
+
+def test_a_fault_behind_another_error_is_named(bench):
+    bench.tools.change = raising(chained(RuntimeError("outer"), DENIED))
+    text = bench("try", "--set", "t=7")[1]
+    assert "PermissionError" in text and "Access is denied" in text and "outer" in text
+
+
+def test_three_faults_in_a_row_stop_the_solves_until_the_maintainer_resumes(bench):
+    going = bench.tools.change
+    bench("try", "--set", "t=8")
+    for faults in (2, 3):  # a solve between them starts the count again
+        bench.tools.change = raising(DENIED)
+        for _ in range(faults):
+            text = bench("try", "--set", "t=7")[1]
+        if faults == 2:
+            assert "maintainer" not in text and "nothing to resume" in bench("resume")[1]
+            bench.tools.change = going
+            bench("try", "--set", "t=9")
+    assert "maintainer" in text
+    calls = len(bench.tools.calls)
+    for command in (["try", "--set", "t=7"], ["try", "--set", "t=10"], ["check", 1]):
+        code, text = bench(*command)
+        assert code == 2 and "maintainer" in text and "resume" not in text
+    assert len(bench.tools.calls) == calls
+    assert "Stopped: 3 faults" in bench("history")[1]
+    assert "already tried" in bench("try", "--set", "t=8")[1]  # nothing to solve
+    assert bench("mass", "--set", "t=7")[0] == 0
+    bench.tools.change = going
+    assert bench("resume")[0] == 0 and len(bench.log("resume")) == 1
+    assert bench("try", "--set", "t=7")[0] == 0
+    assert bench.data("history")["attempts_left"] == 9
+
+
+def test_faults_of_tries_and_checks_count_together(bench):
+    bench("try", "--set", "t=8")
+    bench.tools.change = raising(FULL)
+    bench("try", "--set", "t=7")
+    bench("check", 1)
+    assert "maintainer" in bench("check", 1)[1]
+    assert bench("check", 1)[0] == 2
+
+
+def test_retry_solves_an_error_again_for_another_attempt(bench):
+    going, bench.tools.change = bench.tools.change, raising(RuntimeError("no convergence"))
+    bench("try", "--set", "t=7")
+    text = bench("try", "--set", "t=7", "--retry")[1]
+    assert "Attempt 2" in text and "ERROR" in text and "Attempts left: 10 of 12" in text
+    bench.tools.change = going
+    assert "Attempt 2" in bench("try", "--set", "t=7")[1]  # the last error, free
+    code, text = bench("try", "--set", "t=7", "--retry")
+    assert code == 0 and "Attempt 3: t = 7 mm\nPASS" in text and "9 of 12" in text
+    text = bench("try", "--set", "t=7")[1]
+    assert "Attempt 3" in text and "already tried" in text
+    assert len(bench.tools.calls) == 3
+
+
+@pytest.mark.parametrize(("value", "outcome"), [("t=7", "pass"), ("t=6", "fail")])
+def test_retry_is_refused_for_a_result(bench, value, outcome):
+    bench("try", "--set", value)
+    code, text = bench("try", "--set", value, "--retry")
+    assert code == 2 and f"is a {outcome}" in text and len(bench.tools.calls) == 1
+    assert bench.log("refusal")[0]["retry"] is True
+
+
+def test_retry_needs_an_attempt_and_is_a_plain_try_for_new_values(bench):
+    bench.write(attempts=1)
+    bench.tools.change = raising(RuntimeError("no convergence"))
+    assert "Attempt 1" in bench("try", "--set", "t=7", "--retry")[1]
+    code, text = bench("try", "--set", "t=7", "--retry")
+    assert code == 2 and "no attempts left" in text
+
+
+@pytest.mark.parametrize("how", ["make", "write"])
+def test_a_temporary_folder_that_cannot_be_used_is_refused_first(bench, how):
+    def broken(*args, **kwargs):
+        raise DENIED
+
+    def check(command, *rest):
+        with bench.monkeypatch.context() as patch:
+            if how == "make":
+                patch.setattr(attempt.tempfile, "mkdtemp", broken)
+            else:
+                real = attempt.Path.write_text
+                patch.setattr(
+                    attempt.Path,
+                    "write_text",
+                    lambda p, *a, **k: broken() if p.name == "file.txt" else real(p, *a, **k),
+                )
+            code, text = bench(command, *rest)
+        assert code == 2 and "temporary folder" in text and "Access is denied" in text
+
+    check("brief")  # a run doesn't start
+    assert not (bench.run / attempt.LOG).exists()
+    bench("try", "--set", "t=8")
+    check("try", "--set", "t=7")
+    check("check", 1)
+    check("mass", "--set", "t=7")
+    assert len(bench.log("start")) == 1 and bench.log("check_start") == []
+    assert len(bench.log("refusal")) == 3 and len(bench.tools.calls) == 1
+
+
+# --- mass ---------------------------------------------------------------------------------
+
+
+def test_mass_uses_no_attempt_and_is_logged(bench):
+    bench.write(T + R, attempts=1)
+    code, text = bench("mass", "--set", "t=7.25", "--set", "r=2")
+    assert code == 0 and "Mass of t = 7.25 mm, r = 2 mm: 74.50 g" in text
+    assert "nothing about whether the design passes" in text
+    (entry,) = bench.log("mass")
+    assert entry["values"] == {"t": 7.25, "r": 2} and entry["mass_g"] == 74.5
+    assert bench.tools.calls == [] and bench.log("start") == []
+    bench("try", "--set", "t=8")
+    data = bench.data("mass", "--set", "t=7")  # also with no attempt left
+    assert data["mass_g"] == 73 and data["attempts_left"] == 0 and data["attempt"] is None
+    text = bench("mass", "--set", "t=7")[1]
+    assert "10.00 g (12.0%) lighter than the lightest pass, attempt 1, 83.00 g" in text
+
+
+def test_mass_of_values_with_a_result_is_that_results(bench):
+    bench("try", "--set", "t=6")
+    bench.tools.mass = None  # not called
+    code, text = bench("mass", "--set", "t=6")
+    assert code == 0 and "63.00 g" in text and "from attempt 1, a fail" in text
+
+
+@pytest.mark.parametrize("setting", ["t=7.1", "t=11", "r=4", "t=nan"])
+def test_mass_refuses_what_a_try_refuses(bench, setting):
+    refused = bench("try", "--set", setting)
+    assert refused[0] == 2 and bench("mass", "--set", setting) == refused
+    assert bench.log("mass") == []
+
+
+def test_mass_is_refused_once_submitted(bench):
+    bench("try", "--set", "t=7")
+    bench("submit", 1)
+    code, text = bench("mass", "--set", "t=8")
+    assert code == 2 and "closed" in text
+
+
+@pytest.mark.parametrize(
+    ("exc", "outcome"), [(DENIED, "fault"), (RuntimeError("no solid"), "error"), (None, "error")]
+)
+def test_a_mass_that_cannot_be_had_uses_no_attempt(bench, exc, outcome):
+    def mass(*args):
+        if exc:
+            raise exc
+        return math.nan
+
+    going, bench.tools.mass = bench.tools.mass, mass
+    code, text = bench("mass", "--set", "t=7")
+    assert code == 1 and "No mass for t = 7 mm" in text and "No attempt used" in text
+    assert bench.log("mass")[0]["outcome"] == outcome
+    assert bench.data("history")["attempts_left"] == 12
+    bench.tools.mass = going  # neither blocks the values
+    assert bench("mass", "--set", "t=7")[0] == 0
+
+
+# --- checks on a finer mesh ---------------------------------------------------------------
+
+
+def test_a_check_that_holds(bench):
+    bench("try", "--set", "t=7")
+    bench.tools.change = lambda values, mesh: {"largest_down_mm": 0.404}
+    code, text = bench("check", 1)
+    assert code == 0 and "HOLDS" in text and "indication" in text and "`confirm`" in text
+    assert "deflection: 0.4000 mm at 2 mm, 0.4040 mm at 1.4 mm, change 0.99%" in text
+    assert "with it added 0.4080 mm, within the limit of 0.5 mm" in text
+    assert "Attempts left: 10 of 12" in text
+    assert bench.tools.calls[1] == ({"t": 7, "r": 3}, 1.4, 150)
+    assert [e["event"] for e in bench.log()][-2:] == ["check_start", "check"]
+    (entry,) = bench.log("check")
+    assert entry["attempt"] == 1 and entry["outcome"] == "holds" and entry["mesh_mm"] == 1.4
+    again = bench("check", 1)  # free
+    assert again[0] == 0 and "already checked" in again[1] and "10 of 12" in again[1]
+    assert again[1].splitlines()[1:] == text.splitlines()[1:] and len(bench.tools.calls) == 2
+    history = bench("history")[1]
+    assert "check on a 1.4 mm mesh: holds; changes: deflection 0.99%" in history
+    assert "WARNING" not in bench("submit", 1)[1]
+
+
+@pytest.mark.parametrize(
+    ("change", "why"),
+    [
+        ({"largest_down_mm": 0.52}, "FAIL: over the limit"),
+        ({"largest_down_mm": 0.45}, "FAIL: must be under 2%"),
+        ({"stress_fillet_mpa": 64.0}, "FAIL: must be under 5%"),
+        ({"stress_body_mpa": math.nan}, "body stress: FAIL, a solve gave no value"),
+        ({"stress_fillet_mpa": None}, "fillet stress: FAIL, a solve gave no value"),
+    ],
+)
+def test_a_check_that_fails_leaves_a_pass_that_can_be_submitted(bench, change, why):
+    bench("try", "--set", "t=7")
+    bench.tools.change = lambda values, mesh: change
+    code, text = bench("check", 1)
+    assert code == 0 and "DOES NOT HOLD" in text and why in text
+    data = bench.data("check", 1)  # strict JSON
+    assert data["outcome"] == "fails" and data["repeat"]
+    data = bench.data("history")
+    assert data["attempts"][0]["outcome"] == "pass" and data["lightest_pass"] == 1
+    code, text = bench("submit", 1)
+    assert code == 0 and "WARNING" in text and "did not hold" in text
+
+
+def test_a_change_that_would_pass_the_limit_does_not_hold(bench):
+    """Each mesh is within the limit; the change added to the finer value is not."""
+    bench.tools.change = lambda values, mesh: {"largest_down_mm": 0.499 if mesh < 2 else 0.495}
+    assert "PASS" in bench("try", "--set", "t=7")[1]
+    text = bench("check", 1)[1]
+    assert "DOES NOT HOLD" in text and "with it added 0.5030 mm, FAIL: over" in text
+
+
+def test_a_place_that_is_absent_is_not_checked(bench):
+    bench.tools.change = lambda values, mesh: {"stress_fillet_mpa": None}
+    bench("try", "--set", "t=7")
+    text = bench("check", 1)[1]
+    assert "HOLDS" in text and "fillet stress: not checked" in text
+
+
+def test_a_check_is_refused_without_a_pass_or_an_attempt_or_when_closed(bench):
+    bench.write(attempts=3)
+    bench("try", "--set", "t=6")
+    assert "not a pass: fail" in bench("check", 1)[1]
+    assert "there is no attempt 9" in bench("check", 9)[1]
+    bench("try", "--set", "t=7")
+    assert "Attempts left: 0 of 3" in bench("check", 2)[1]  # a check can use the last one
+    assert "no attempts left" in bench("try", "--set", "t=9")[1]
+    assert bench("check", 2)[0] == 0
+    bench("submit", 2)
+    code, text = bench("check", 2)
+    assert code == 2 and "closed" in text and len(bench.tools.calls) == 3
+
+
+def test_a_check_with_no_attempt_left_is_refused(bench):
+    bench.write(attempts=1)
+    bench("try", "--set", "t=7")
+    code, text = bench("check", 1)
+    assert code == 2 and "no attempts left" in text and bench.log("check_start") == []
+
+
+def test_a_check_that_ends_in_an_error_a_fault_or_is_interrupted(bench):
+    bench("try", "--set", "t=7")
+    bench.tools.change = raising(DENIED)
+    code, text = bench("check", 1)
+    assert code == 1 and "FAULT" in text and "11 of 12" in text
+    bench.tools.change = raising(KeyboardInterrupt())
+    assert bench("check", 1)[0] == 130
+    history = bench("history")[1]
+    assert "check on a 1.4 mm mesh: fault (free): PermissionError" in history
+    assert "check on a 1.4 mm mesh: interrupted" in history and "10 of 12" in history
+    bench.tools.change = raising(RuntimeError("no convergence"))
+    code, text = bench("check", 1)
+    assert code == 1 and "ERROR" in text and "stays a pass" in text and "9 of 12" in text
+    calls = len(bench.tools.calls)
+    code, text = bench("check", 1)
+    assert code == 1 and "already checked" in text and len(bench.tools.calls) == calls
+    assert [c["outcome"] for c in bench.data("history")["checks"]] == [
+        "fault",
+        "interrupted",
+        "error",
+    ]
+    code, text = bench("submit", 1)
+    assert code == 0 and "ended in an error" in text
+
+
+def test_a_check_holds_the_lock_and_shows_as_running(bench):
+    answers = []
+
+    def meanwhile(values, mesh):
+        answers.extend([bench("mass"), bench("history")])
+        return {}
+
+    bench("try", "--set", "t=7")
+    bench.tools.change = meanwhile
+    bench("check", 1)
+    assert answers[0][0] == 2 and "another command holds this run (check" in answers[0][1]
+    assert "interrupted  (or still running" in answers[1][1]
+
+
+# --- output -------------------------------------------------------------------------------
+
+
+def test_a_pass_says_its_margin_and_warns_when_it_is_small(bench):
+    text = bench("try", "--set", "t=7")[1]
+    assert "Governs: deflection, at 80.0% of its limit, a margin of 20.00%" in text
+    assert "WARNING" not in text
+    bench.tools.change = lambda values, mesh: {"largest_down_mm": 0.4993}
+    text = bench("try", "--set", "t=7.25")[1]
+    assert "a margin of 0.14%" in text and "WARNING: under 1% margin" in text
+    assert "check 2" in text and len(text.splitlines()) <= 12
+    bench.tools.change = lambda values, mesh: {"largest_down_mm": 0.6}
+    assert "margin" not in bench("try", "--set", "t=5")[1]
+
+
+def test_history_shows_the_trend(bench):
+    bench("try", "--set", "t=7")
+    bench("try", "--set", "t=6")
+    text = bench("history")[1]
+    assert "73.00 g  0.4000 mm down  60.0 MPa  deflection governs, 80.0% of its limit" in text
+    assert "63.00 g  0.6000 mm down  60.0 MPa" in text
+
+
+def test_the_log_of_the_first_run_reads_as_before(bench):
+    """It has none of the later events, and an error that would now be a fault."""
+    old = attempt.sweep.REPO / "docs" / "runs" / "2026-12-26-bracket-300n-attempts.jsonl"
+    problem = (attempt.HERE / "problems" / "l_bracket_300n.toml").read_bytes()
+    bench.problem.write_bytes(problem)
+    bench.run.mkdir()
+    (bench.run / attempt.PROBLEM).write_bytes(problem)
+    events = [json.loads(line) for line in old.read_text(encoding="utf-8").splitlines()]
+    script = bench.run / events[0]["script"]
+    script.write_bytes(b"// made up\n")
+    events[0]["problem_sha256"] = attempt.sha256(problem)
+    events[0]["script_sha256"] = attempt.sha256(script.read_bytes())
+    log = bench.run / attempt.LOG
+
+    def write(events):
+        log.write_text("".join(json.dumps(e) + "\n" for e in events), encoding="utf-8")
+
+    write(events)
+    data = bench.data("history")
+    assert data["attempts_left"] == 5 and data["submitted"] == 5 and data["checks"] == []
+    assert [a["outcome"] for a in data["attempts"]] == [
+        "error", "pass", "pass", "fail", "pass", "pass", "fail"
+    ]  # fmt: skip
+    assert "87.84 g  0.4923 mm down  71.2 MPa" in bench("history")[1]
+    write([e for e in events if e["event"] != "submit"])
+    first = ("try", "--set", "t=10", "--set", "r=3")
+    assert "already tried" in bench(*first)[1]
+    assert "Attempts left: 4 of 12" in bench(*first, "--retry")[1]
+
+
+def test_cargo_is_quiet_unless_the_build_fails(monkeypatch, capfd):
+    done = subprocess.CompletedProcess([], 0, "", "warning: the manifest\n")
+    monkeypatch.setattr(sweep.subprocess, "run", lambda *a, **k: done)
+    said = {"executable": "x/package", "target": {"name": "package"}}
+    done.stdout = json.dumps(said) + "\n"
+    assert sweep.build_program().name == "package"
+    assert capfd.readouterr() == ("", "")
+    done.returncode = 101
+    with pytest.raises(sweep.SweepError, match="cargo could not build"):
+        sweep.build_program()
+    assert "the manifest" in capfd.readouterr().err
+
+
 # --- submitting ---------------------------------------------------------------------------
 
 
@@ -334,7 +752,7 @@ def test_only_a_pass_can_be_submitted_once_and_that_closes_the_run(bench):
     assert "there is no attempt 9" in bench("submit", 9)[1]
     assert "not a pass: fail" in bench("submit", 1)[1]
     code, text = bench("submit", 2)
-    assert code == 0 and "Submitted attempt 2: t = 7 mm, 73.0 g" in text
+    assert code == 0 and "Submitted attempt 2: t = 7 mm, 73.00 g" in text
     assert "already submitted" in bench("submit", 3)[1]
     for value in ("t=9", "t=7"):  # also values already tried
         code, text = bench("try", "--set", value)
@@ -507,6 +925,33 @@ def test_the_brief_has_every_limit_and_range(bench):
     assert bench.data("history")["attempts"][0]["values"] == {"t": 7, "r": 3}
 
 
+def test_the_brief_says_what_each_step_costs(bench):
+    text = bench("brief")[1]
+    for said in (
+        "includes the fillet",
+        "--retry solves them again and uses another attempt",
+        "A fault of the computer, not of the design, is free",
+        "mass is free",
+        "check uses one",
+        "1.4 mm instead of 2 mm",
+        "the environment that this brief was run in",
+    ):
+        assert said in text
+
+
+def test_the_brief_as_tools_names_tools_and_holds_no_path(bench):
+    bench.write(T + R)
+    code, text = bench("brief", "--as-tools")
+    assert code == 0 and "4 to 10 mm in steps of 0.25 mm" in text
+    for tool in ("brief", "mass", "try_design", "check", "history", "submit"):
+        assert f"  {tool}: " in text
+    for path in (bench.run, bench.problem, attempt.HERE, sys.executable):
+        assert str(path) not in text
+    for hidden in ("/", "\\", ".py", ".toml", "--", "confirm", "resume", "PATH"):
+        assert hidden not in text
+    assert bench.data("brief", "--as-tools")["brief"] == text.rstrip("\n")
+
+
 def test_the_shipped_problem(bench):
     problem = attempt.read_problem(SHIPPED.read_bytes())
     assert (SHIPPED.parent / problem["script"]).resolve() == sweep.SCRIPT
@@ -547,3 +992,23 @@ def test_a_coarse_try_at_7_5_mm(bench):
     assert row["largest_down_mm"] == pytest.approx(0.492 * 150 / 200, rel=0.05)
     assert entry["outcome"] == "pass" and "not checked" not in text
     assert (bench.run / "attempts" / "01" / "mesh_4").is_dir()
+
+
+def test_mass_agrees_with_a_solve(bench):
+    pytest.importorskip("OCP")
+    pytest.importorskip("puzzle")
+    from puzzle.jobs import runtime_for
+
+    if not runtime_for("calculix").available("ccx"):
+        pytest.skip("CalculiX is not on PUZZLE_SOLVER_PATH")
+    if shutil.which("cargo") is None:
+        pytest.skip("cargo is not on the PATH")
+    bench.write(T + R, script=sweep.SCRIPT.as_posix(), mesh=4.0)
+    bench.tools = None
+    setting = ("--set", "t=8.25", "--set", "r=7", "--program", sweep.build_program())
+    assert bench("mass", *setting)[0] == 0
+    bench("try", *setting)
+    (alone,), (solve,) = bench.log("mass"), bench.log("try")
+    assert solve["row"]["failed_checks"] == []
+    assert alone["mass_g"] == pytest.approx(solve["row"]["mass_g"], abs=1e-6)
+    assert alone["mass_g"] == pytest.approx(87.84, abs=0.005)

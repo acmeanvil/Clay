@@ -173,10 +173,13 @@ design at a time, and each is solved and judged as in the sweep, then logged.
 | Command | What it does |
 | --- | --- |
 | `brief` | gives the problem in words, and how to use the other commands |
+| `mass` | gives one design's mass without solving it; says nothing about whether it passes |
 | `try` | builds, solves, judges and logs one design |
-| `history` | lists every attempt, and the lightest pass so far |
+| `check` | solves a passing attempt again on the first of the two finer meshes, and compares |
+| `history` | lists every attempt and check with the main values, and the lightest pass so far |
 | `submit` | takes the number of a passing attempt as the final answer, once, and closes the run |
 | `confirm` | for the maintainer: solves the submitted design on the two finer meshes |
+| `resume` | for the maintainer: allows solves again after three faults in a row |
 
 ```sh
 cd ../Puzzle && pixi run --frozen -e dev python ../Clay/experiments/bracket/attempt.py try \
@@ -185,9 +188,35 @@ cd ../Puzzle && pixi run --frozen -e dev python ../Clay/experiments/bracket/atte
 ```
 
 Every command takes `--problem` and `--run`, and `--json` for the same as JSON. The first
-one starts the run in a new or empty folder. Trying a design that already has a result gives
-that result again, free. The log catches mistakes, not cheating: whoever can write to the
-run folder can change it.
+one starts the run in a new or empty folder. The log catches mistakes, not cheating: whoever
+can write to the run folder can change it. [An MCP server](design-server.md) gives an agent
+the same steps as tools, and `brief --as-tools` describes them that way.
+
+What uses an attempt:
+
+| What | Attempts |
+| --- | --- |
+| `try` with new values, also if it ends in an error or is interrupted | one |
+| `try` with values that have a result or an error: the logged one again | none |
+| `try --retry`, only for values that ended in an error: solves them again | one |
+| `check`, also if it ends in an error or is interrupted | one; asking again is free |
+| a fault of the computer, in `try` or `check` | none; the same command solves again |
+| `mass`, and anything refused | none |
+
+**Faults.** A solve ends in a fault, not an error, when the system refused something (Python's
+`OSError`) or memory ran out (`MemoryError`), also as the cause of another error. A missing
+file or a time limit is still an error, because a design whose solve fails can cause those.
+So is a failure inside a program that the loop starts, such as the package writer: only its
+text comes back. After three faults in a row, `try` and `check` are refused. The maintainer
+then puts the computer right and runs `attempt.py resume` with the same `--problem` and
+`--run`. A run also won't start, and nothing is built or solved, while Python can't make and
+use a temporary folder.
+
+**A check** adds the change between the attempt's mesh and the finer one to the finer value,
+and says whether each limit still holds, by the sweep's rules. It is an indication: `confirm`
+compares two finer meshes and decides. The attempt stays a pass and can be submitted whatever
+the check says, with a warning if it failed. For 300 N, `t` = 8.25 and `r` = 7 mm, a check took
+under two minutes on the Windows workstation, and `mass` about three seconds.
 
 In the [first run](runs/2026-12-26-bracket-300n.md), for 300 N with thickness and fillet
 radius both free, an agent came within 0.13% of the lightest allowed design in 7 attempts.
