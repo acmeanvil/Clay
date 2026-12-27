@@ -14,5 +14,6 @@ separate commits, which the note names.
 | [Fifth run](2026-11-25-fifth-run.md) | Claude Code (headless), Opus, Sonnet and Haiku 5.5, two attempts | 12 of 12 (the two requirement briefs) |
 | [Sixth run](2026-11-25-sixth-run.md) | Claude Code (headless), Opus, Sonnet and Haiku 5.5, two attempts | 10 of 12: Sonnet failed `manifold_printable` twice |
 | [Seventh run](2026-11-26-seventh-run.md) | Claude Code (headless), Opus, Sonnet and Haiku 5.5, two attempts | 3 of 6 on `drained_block`: Opus 1, Sonnet 2, Haiku 0 |
+| [Design loop, first run](2026-12-26-bracket-300n.md) | looking_glass, Sonnet 5.6 | bracket for 300 N, with `attempt.py` instead of the test tasks: 0.13% heavier than the best design |
 
 How to do a run: the `clay-live-run` skill (`.claude/skills/clay-live-run/SKILL.md`).
