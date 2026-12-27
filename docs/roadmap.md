@@ -58,7 +58,12 @@ check with a safety factor. The sweep picks 7.5 mm, with deflection deciding
 
 Next, in this order:
 
-1. **An agent-driven design loop.**
+1. **An agent-driven design loop.** Begun: [`attempt.py`](../experiments/bracket/attempt.py)
+   lets an agent try, judge and submit designs ([how it works](bracket-slice.md#the-design-loop)).
+   In its [first run](runs/2026-12-26-bracket-300n.md) an agent chose a bracket's thickness
+   and fillet for 300 N, 0.13% heavier than the best a systematic search found, and finer
+   meshes confirmed it. Still to do: a server between the agent and the run folder, so that
+   it can't change the log; then more runs, with other models and harder problems.
 
 Then, later:
 

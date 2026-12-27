@@ -162,6 +162,36 @@ uncommitted changes, so its commit alone doesn't reproduce the run.
 
 So 7.5 mm is a result of this exercise, not a finished part.
 
+## The design loop
+
+[`attempt.py`](../experiments/bracket/attempt.py) lets an agent do the choosing instead of
+the sweep. A problem file, such as
+[`l_bracket.toml`](../experiments/bracket/problems/l_bracket.toml), fixes the load, the
+limits, which parameters may change and how many attempts there are. The agent tries one
+design at a time, and each is solved and judged as in the sweep, then logged.
+
+| Command | What it does |
+| --- | --- |
+| `brief` | gives the problem in words, and how to use the other commands |
+| `try` | builds, solves, judges and logs one design |
+| `history` | lists every attempt, and the lightest pass so far |
+| `submit` | takes the number of a passing attempt as the final answer, once, and closes the run |
+| `confirm` | for the maintainer: solves the submitted design on the two finer meshes |
+
+```sh
+cd ../Puzzle && pixi run --frozen -e dev python ../Clay/experiments/bracket/attempt.py try \
+  --problem ../Clay/experiments/bracket/problems/l_bracket.toml \
+  --run <run folder> --set t=7.5 --note "why"
+```
+
+Every command takes `--problem` and `--run`, and `--json` for the same as JSON. The first
+one starts the run in a new or empty folder. Trying a design that already has a result gives
+that result again, free. The log catches mistakes, not cheating: whoever can write to the
+run folder can change it.
+
+In the [first run](runs/2026-12-26-bracket-300n.md), for 300 N with thickness and fillet
+radius both free, an agent came within 0.13% of the lightest allowed design in 7 attempts.
+
 ## Earlier: rigid back
 
 The first sweep held the whole back face rigidly, had no fillet and judged deflection only.
