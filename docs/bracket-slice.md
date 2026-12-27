@@ -220,6 +220,8 @@ under two minutes on the Windows workstation, and `mass` about three seconds.
 
 In the [first run](runs/2026-12-26-bracket-300n.md), for 300 N with thickness and fillet
 radius both free, an agent came within 0.13% of the lightest allowed design in 7 attempts.
+In [ten more runs](runs/2026-12-27-bracket-two.md), with a thickness for each leg and five
+models, eight found the lightest one.
 
 ## Earlier: rigid back
 

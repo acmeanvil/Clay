@@ -65,8 +65,10 @@ Next, in this order:
    meshes confirmed it. Since then a fault of the computer uses no attempt and an error can
    be retried, `mass` gives a design's mass without a solve, and `check` solves a passing
    attempt on a finer mesh. A [server](design-server.md) goes between the agent and the run
-   folder, so that it can't change the log. Still to do: more runs, with other models, and a
-   harder problem.
+   folder, so that it can't change the log. In [ten more runs](runs/2026-12-27-bracket-two.md),
+   with five models and three values to choose, eight found the best design and two came
+   within 0.4%. Still to do: checks that don't outlast the client, a list of the designs
+   below a given mass, a fuller brief, and harder problems.
 
 Then, later:
 
