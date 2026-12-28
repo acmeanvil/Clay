@@ -167,16 +167,18 @@ So 7.5 mm is a result of this exercise, not a finished part.
 [`attempt.py`](../experiments/bracket/attempt.py) lets an agent do the choosing instead of
 the sweep. A problem file, such as
 [`l_bracket.toml`](../experiments/bracket/problems/l_bracket.toml), fixes the load, the
-limits, which parameters may change and how many attempts there are. The agent tries one
-design at a time, and each is solved and judged as in the sweep, then logged.
+limits, which parameters may change and how many attempts there are. Its `brief` says what to
+design, and its optional `setup` says how the part lies and is held. The agent tries one
+design at a time, and each is solved and judged as in the sweep, then logged. A try also gives
+the fillet's highest stress on the half nearer each leg, for information.
 
 | Command | What it does |
 | --- | --- |
 | `brief` | gives the problem in words, and how to use the other commands |
-| `mass` | gives one design's mass without solving it; says nothing about whether it passes |
+| `mass` | gives a design's mass without solving it (`--set`), or up to 20 designs' (`--design t=8,r=7`, once for each); says nothing about whether they pass |
 | `try` | builds, solves, judges and logs one design |
 | `check` | solves a passing attempt again on the first of the two finer meshes, and compares |
-| `history` | lists every attempt and check with the main values, and the lightest pass so far |
+| `history` | lists every attempt and check with the mass, deflection and judged stresses, and the lightest pass so far |
 | `submit` | takes the number of a passing attempt as the final answer, once, and closes the run |
 | `confirm` | for the maintainer: solves the submitted design on the two finer meshes |
 | `resume` | for the maintainer: allows solves again after three faults in a row |
@@ -212,6 +214,9 @@ then puts the computer right and runs `attempt.py resume` with the same `--probl
 `--run`. A run also won't start, and nothing is built or solved, while Python can't make and
 use a temporary folder.
 
+**Time limits.** CalculiX is stopped after 1 hour in a try or a check, and after 3 hours in
+`confirm`. Either is an error.
+
 **A check** adds the change between the attempt's mesh and the finer one to the finer value,
 and says whether each limit still holds, by the sweep's rules. It is an indication: `confirm`
 compares two finer meshes and decides. The attempt stays a pass and can be submitted whatever
@@ -222,6 +227,12 @@ In the [first run](runs/2026-12-26-bracket-300n.md), for 300 N with thickness an
 radius both free, an agent came within 0.13% of the lightest allowed design in 7 attempts.
 In [ten more runs](runs/2026-12-27-bracket-two.md), with a thickness for each leg and five
 models, eight found the lightest one.
+
+**A harder pair.** [`l_bracket_tapered_a.toml`](../experiments/bracket/problems/l_bracket_tapered_a.toml)
+and [`l_bracket_tapered_b.toml`](../experiments/bracket/problems/l_bracket_tapered_b.toml) share
+[a bracket](../examples/l_bracket_tapered.rhai) whose arm tapers and has a lightening hole. It
+has six values to choose, and the two differ only in their deflection limit. No agent has
+been run on them yet.
 
 ## Earlier: rigid back
 

@@ -75,6 +75,9 @@ WALL_ZONE_MM = 1.0
 # each, in N, once well open. It is CalculiX's default, which Puzzle doesn't change.
 GAP_PULL_N = 1e-3
 
+TIMEOUT_S = 3600.0  # a CalculiX run is stopped after this long, unless `solve` is told
+SAME_M = 1e-9  # two distances this close are the same, in metres
+
 # What CalculiX's log says when it factors the system. An iterative solve names none.
 DIRECT_SOLVERS = ("PARDISO", "SPOOLES", "PASTIX")
 
@@ -336,12 +339,13 @@ def solve(
     force_n: Sequence[float],
     mesh_mm: float,
     work: str | Path,
-    timeout_s: float = 3600,
+    timeout_s: float = TIMEOUT_S,
     *,
     hold: str = "rigid",
     screws: Screws | None = None,
     fillet: str | None = None,
     fillet_mesh_mm: float | None = None,
+    fillet_sides: dict[str, str] | None = None,
 ) -> dict:
     """Spread the total force `force_n` (x, y, z in N) over the faces called `loaded` and
     solve: static, second-order tetrahedra, CalculiX with a direct solver. The run's files
@@ -350,6 +354,10 @@ def solve(
     hold="rigid" holds every face called `fixed`. hold="screws" holds the part by `screws`,
     and `fixed` is the face against the wall, which can push but not pull or rub.
     `fillet` names faces to report the stress on, meshed at `fillet_mesh_mm` if given.
+    `fillet_sides` names the two flat faces the fillet runs between, each by a word for its
+    side, such as {"flange": "flange/+x", "arm": "arm/+z"}: the fillet's highest stress is
+    then also given for the half nearer each (`fillet_halves`). A CalculiX run that takes
+    longer than `timeout_s` is stopped.
 
     `balance_error` is |reaction + force| / |force|. Where `fixed` and `loaded` share an
     edge it is not zero: CalculiX's reaction includes the load applied to the shared nodes."""
@@ -371,6 +379,8 @@ def solve(
         if fillet is None:
             raise PackageError("load_invalid", "a fillet mesh size needs a fillet")
         _above_zero("the fillet's mesh size", fillet_mesh_mm)
+    if fillet_sides is not None:
+        _check_sides(package, fillet, fillet_sides)
     # Only the selections used: Puzzle refuses a deck in which any two selections' names
     # differ only by case or punctuation, and an unused one shouldn't stop a solve.
     used = {fixed: held, loaded: pushed}
@@ -497,7 +507,9 @@ def solve(
         "hold": hold,
         "increments": increments,  # the load's, with screws: 1, or 10 if 1 didn't converge
         "yield_mpa": material.properties["yield_strength"].to_si() / 1e6,
-        "stress_mpa": _stresses(package, run, fixed, loaded, fillet, force, on_part, into),
+        "stress_mpa": _stresses(
+            package, run, fixed, loaded, fillet, force, on_part, into, fillet_sides
+        ),
         **held_by,
     }
 
@@ -508,6 +520,18 @@ def mass_g(package: Package) -> float:
     volume = package.model[package.selections[package.body].members[0]].measure
     material = add_library_material(Project(name="mass"), MATERIAL)
     return volume * material.properties["density"].to_si() * 1000
+
+
+def _check_sides(package: Package, fillet: str | None, sides: dict[str, str]) -> None:
+    """Refuse sides of a fillet that can't be used, before meshing."""
+    if fillet is None:
+        raise PackageError("load_invalid", "a fillet's sides need a fillet")
+    if len(sides) != 2 or len(set(sides.values())) != 2:
+        raise PackageError("load_invalid", f"name the two faces a fillet runs between: {sides}")
+    for name in sides.values():
+        package.face(name)
+        if name not in package.normals:
+            raise PackageError("load_invalid", f"'{name}' is not flat, so no side of a fillet")
 
 
 def _above_zero(what: str, value: float) -> None:
@@ -672,8 +696,12 @@ def _stresses(
     force: list[float],
     on_part: _Forces | None,
     into: np.ndarray | None,
+    fillet_sides: dict[str, str] | None = None,
 ) -> dict:
-    """Von Mises stresses at the last step, in MPa, and where (docs/bracket-realistic.md)."""
+    """Von Mises stresses at the last step, in MPa, and where (docs/bracket-realistic.md).
+
+    `fillet_halves` is the fillet's highest stress on the half nearer each of its sides, by
+    the side's word; None without `fillet_sides`."""
     step, mesh = run.results.steps[-1], run.mesh
     field = step.fields["stress"]
     values, xyz = von_mises(field.values) / 1e6, mesh.node_coords(field.ids)
@@ -688,13 +716,21 @@ def _stresses(
 
     body, body_at = largest(judged)
     peak, peak_at = largest(np.ones(len(values), bool))
-    at_fillet = None
+    at_fillet, halves = None, None
     if fillet is not None:
         on = np.isin(field.ids, mesh.groups[f"{PART}/{fillet}"].node_ids)
         at_fillet, _ = largest(on)
+        if fillet_sides:
+            planes = {
+                side: (_centre(package, name), np.asarray(package.normals[name], float))
+                for side, name in fillet_sides.items()
+            }
+            near = nearest_plane(xyz, planes)
+            halves = {side: largest(on & near[side])[0] for side in fillet_sides}
     net = None if on_part is None else _net_section(package, run, loaded, force, on_part, into)
     return {
         "fillet": at_fillet,
+        "fillet_halves": halves,
         "body": body,
         "body_at_mm": body_at,
         "peak": peak,
@@ -714,6 +750,15 @@ def outside_zones(
         out = xyz - centre
         clear &= np.linalg.norm(out - np.outer(out @ axis, axis), axis=1) > HOLE_ZONE_MM * MM
     return clear
+
+
+def nearest_plane(xyz: np.ndarray, planes: dict[str, tuple]) -> dict[str, np.ndarray]:
+    """Which points are nearest each plane, a (point on it, unit normal) by name. On a fillet
+    between two flat faces that is its half toward each face, whatever its radius and
+    wherever it is. A point as near to two planes is in both halves. In metres."""
+    away = {name: np.abs((xyz - point) @ normal) for name, (point, normal) in planes.items()}
+    least = np.minimum.reduce(list(away.values()))
+    return {name: distance <= least + SAME_M for name, distance in away.items()}
 
 
 def _nearest(mesh, selection: str, xyz: np.ndarray) -> tuple[np.ndarray, np.ndarray]:

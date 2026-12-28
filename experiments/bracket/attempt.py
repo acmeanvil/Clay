@@ -2,6 +2,7 @@
 
     python attempt.py brief   --problem problems/l_bracket.toml --run <folder>
     python attempt.py mass    --problem ... --run ... --set t=VALUE
+    python attempt.py mass    --problem ... --run ... --design t=VALUE,r=VALUE --design ...
     python attempt.py try     --problem ... --run ... --set t=VALUE [--note TEXT] [--retry]
     python attempt.py check   --problem ... --run ... ATTEMPT
     python attempt.py history --problem ... --run ...
@@ -10,16 +11,17 @@
     python attempt.py resume  --problem ... --run ...      (for the maintainer; after faults)
 
 A problem file (problems/l_bracket.toml) fixes the goal: the lowest mass within a deflection
-and a stress limit. The agent picks the values, one attempt at a time; it needs only this
+and a stress limit. Its `setup`, which it may leave out, says how the part lies and is held, for
+the brief. The agent picks the values, one attempt at a time; it needs only this
 command and its output. Solving and judging are sweep.py's, always held by the screws.
 Run it with Puzzle's `dev` environment, with CalculiX on PUZZLE_SOLVER_PATH.
 
 The run folder gets copies of the problem and the script, `attempts.jsonl` (one line for
 each event, only ever added to) and a folder for each solve. The log's first line has the
 copies' SHA-256, and every command checks them. Refusals are logged, except those of `brief`
-and `history`, and by a folder that another command holds. That catches mistakes, not cheating: whoever
-can write to the folder can change the copies, the hashes and the log together, so an agent
-whose honesty matters must not have write access to it.
+and `history`, and by a folder that another command holds. That catches mistakes, not
+cheating: whoever can write to the folder can change the copies, the hashes and the log
+together, so an agent whose honesty matters must not have write access to it.
 
 `try` and `check` use an attempt, also when they end in an error. A fault of the computer
 (see `fault_behind`) uses none. After FAULTS of them in a row nothing more is solved until the
@@ -59,6 +61,9 @@ READING = "defaults"  # the package made to read the script's parameters
 GRID = 1e-6  # how far off its step a value may be, in mm: rounding, not a choice
 FAULTS = 3  # this many faults of the computer in a row stop the run's solves
 NUMBERS = ("force_down_n", "deflection_limit_mm", "safety_factor", "mesh_mm")
+OPTIONAL = ("setup",)  # text a problem file may leave out
+MASSES = 20  # the most designs `mass` takes at once
+CONFIRM_S = 3 * 3600.0  # how long CalculiX may run in `confirm`; elsewhere load.py's own limit
 
 
 class Refusal(Exception):
@@ -75,10 +80,10 @@ def read_problem(data: bytes) -> dict:
     except ValueError as exc:
         raise Refusal(f"the problem file is not TOML: {exc}") from None
     needed = {"brief", "script", *NUMBERS, "confirm_mesh_mm", "max_attempts", "parameters"}
-    if set(problem) != needed:
-        wrong = ", ".join(sorted(set(problem) ^ needed))
+    if set(problem) - set(OPTIONAL) != needed:
+        wrong = ", ".join(sorted((set(problem) - set(OPTIONAL)) ^ needed))
         raise Refusal(f"the problem file has missing or unknown entries: {wrong}")
-    for name in ("brief", "script"):
+    for name in ("brief", "script", *(n for n in OPTIONAL if n in problem)):
         if not isinstance(problem[name], str) or not problem[name].strip():
             raise Refusal(f"the problem file's {name} must be text")
     for name in NUMBERS:
@@ -324,6 +329,7 @@ def begin(folder: Path, given: bytes, source: Path, tools) -> None:
         "script_sha256": sha256(code),
         "defaults": default,
         "yield_mpa": read["yield_mpa"],
+        "material": read.get("material"),
         "versions": read.get("versions", {}),
     }
     part = folder / READING / LOG
@@ -407,7 +413,7 @@ class Tools:
         self.build()
 
     def read(self, script: Path, folder: Path) -> dict:
-        """The script's parameters, the material's yield, and the versions in use."""
+        """The script's parameters, the material's values, and the versions in use."""
         self.build()
         with output_to(folder / "output.txt"):
             sweep.run([self.program, script, folder])
@@ -416,9 +422,11 @@ class Tools:
             material = add_library_material(Project(name="yield"), MATERIAL)
             versions = sweep.versions()
         construction = json.loads((folder / "construction.json").read_text(encoding="utf-8"))
+        values = material_values(material)
         return {
             "parameters": construction["parameters"],
-            "yield_mpa": material.properties["yield_strength"].to_si() / 1e6,
+            "yield_mpa": values["yield_mpa"],
+            "material": values,
             "versions": versions,
         }
 
@@ -441,9 +449,18 @@ class Tools:
 
             return mass_g(self.package(script, values, folder / "package"))
 
-    def solve(self, script: Path, values: dict, mesh: float, folder: Path, down_n: float):
+    def solve(
+        self,
+        script: Path,
+        values: dict,
+        mesh: float,
+        folder: Path,
+        down_n: float,
+        timeout_s: float | None = None,
+    ):
         """Package and solve one design; its row, as the sweep's. `values` has every
-        parameter of the script."""
+        parameter of the script. `timeout_s` is how long CalculiX may run, if not load.py's
+        own limit."""
         with output_to(folder / "output.txt"):
             from load import MM
 
@@ -462,7 +479,21 @@ class Tools:
             }
             work = folder / f"mesh_{label(mesh)}"
             force = (0.0, 0.0, -down_n)
-            return sweep.solve_package(package, about, values[PARAMETER], mesh, work, force)
+            return sweep.solve_package(
+                package, about, values[PARAMETER], mesh, work, force, timeout_s=timeout_s
+            )
+
+
+def material_values(material) -> dict:
+    """A library material's name and the values a solve uses."""
+    si = {name: quantity.to_si() for name, quantity in material.properties.items()}
+    return {
+        "name": material.name,
+        "stiffness_gpa": si["youngs_modulus"] / 1e9,
+        "poissons_ratio": si["poissons_ratio"],
+        "density_kg_m3": si["density"],
+        "yield_mpa": si["yield_strength"] / 1e6,
+    }
 
 
 def prepare(run: Run, tools) -> None:
@@ -474,15 +505,17 @@ def prepare(run: Run, tools) -> None:
 
 
 def solved(
-    run: Run, tools, values: dict, mesh: float, folder: Path
+    run: Run, tools, values: dict, mesh: float, folder: Path, limit_s: float | None = None
 ) -> tuple[dict, str | None, str | None]:
     """A row, why it can't be trusted, and whether that is an "error" or a "fault" (both None
-    if it can). Whatever goes wrong in a solve is an answer to log, not a crash."""
+    if it can). Whatever goes wrong in a solve is an answer to log, not a crash. `limit_s` is
+    how long CalculiX may run, where the usual limit is too short."""
     row = {}
     everything = run.about["defaults"] | values
+    longer = {} if limit_s is None else {"timeout_s": limit_s}
     try:
         force = run.problem["force_down_n"]
-        row = tools.solve(run.script, everything, mesh, folder, force)
+        row = tools.solve(run.script, everything, mesh, folder, force, **longer)
         bad = row["failed_checks"]
         if not number(row.get("mass_g")) > 0 or not math.isfinite(row["mass_g"]):
             bad = [*bad, "there is no mass"]
@@ -625,6 +658,7 @@ def show_attempt(attempt: dict, run: Run) -> list[str]:
     than = against(mass, passed, run.lightest(besides=number_))
     lines.append(f"Mass: {mass:.2f} g, {than}")
     lines += [requirement(name, r) for name, r in judged["requirements"].items()]
+    lines += fillet_halves(attempt["row"])
     top = judged["highest_stress"]
     if top:
         place = {"fillet": "on the fillet", "body": "in the body"}
@@ -641,6 +675,20 @@ def show_attempt(attempt: dict, run: Run) -> list[str]:
     if passed and share > 0.99:
         lines.append(f"WARNING: under 1% margin. A finer mesh may use it up: check {number_} tells")
     return [*lines, last]
+
+
+def fillet_halves(row: dict) -> list[str]:
+    """The fillet's highest stress on the half toward each leg, for information: the higher
+    of them is the fillet stress that is judged. Nothing for a part without a fillet."""
+    halves = row.get("stress_fillet_halves_mpa")
+    if not halves:
+        return []
+    each = (f"{stress_of(number(v))} MPa toward the {side}" for side, v in halves.items())
+    return [f"  fillet stress on each half, for information: {', '.join(each)}"]
+
+
+def stress_of(value: float | None) -> str:
+    return "no value" if value is None or math.isnan(value) else f"{value:.1f}"
 
 
 def after_fault(run: Run, again: str) -> str:
@@ -695,13 +743,16 @@ def show_check(check: dict, run: Run) -> list[str]:
 def solve_line(a: dict) -> str:
     """The values of a solved attempt, for a row of the history."""
     judged = a["verdict"]
-    asked, top = judged["requirements"], judged["highest_stress"]
+    asked = judged["requirements"]
     down = asked["deflection"]["value"]
     share = asked[judged["governs"]]["share"]
     use = "no value" if share is None else f"{100 * share:.1f}% of its limit"
     moved = "no deflection" if down is None else f"{down:.4f} mm down"
-    stress = f"{asked[top['where']]['value']:.1f} MPa" if top else "no stress"
-    line = f"  {a['row']['mass_g']:.2f} g  {moved}  {stress}"
+    stresses = (
+        "-" if asked[name]["status"] == "not checked" else stress_of(asked[name]["value"])
+        for name in STRESSES
+    )
+    line = f"  {a['row']['mass_g']:.2f} g  {moved}  {' / '.join(stresses)} MPa"
     return f"{line}  {SAID[judged['governs']]} governs, {use}{unchecked(judged)}"
 
 
@@ -737,7 +788,9 @@ def show_history(run: Run, busy: bool) -> list[str]:
                 now_ = busy and last["event"] == "check_start" and c["check"] == last["check"]
                 lines.append(check_line(c) + running * (now_ and c["outcome"] == "interrupted"))
     if lines:
-        lines.insert(0, "Mass, deflection and the highest judged stress of each solved attempt:")
+        places = " / ".join(SAID[name].removesuffix(" stress") for name in STRESSES)
+        what = f"Mass, deflection and the judged stresses ({places}) of each solved attempt:"
+        lines.insert(0, what)
     best = run.lightest()
     lines.append(
         f"Lightest pass: attempt {best['attempt']}, {said(best['values'])}, "
@@ -760,12 +813,14 @@ def show_brief(run: Run, args: argparse.Namespace) -> list[str]:
     limit, factor = problem["deflection_limit_mm"], problem["safety_factor"]
     strength = run.about["yield_mpa"]
     hole, wall = (EXCLUSIONS_MM[k] for k in ("from_each_hole_axis", "from_the_wall"))
-    lines = [" ".join(problem["brief"].split()), "", "You may change:"]
+    sizes = " and ".join(map(label, problem["confirm_mesh_mm"]))
+    lines = [" ".join(problem["brief"].split()), *show_setup(problem, run.about), ""]
+    lines.append("You may change:")
     for name, p in problem["parameters"].items():
         what = f" ({p['what']})" if p.get("what") else ""
         lines.append(
             f"  {name}{what}: {label(p['min'])} to {label(p['max'])} mm in steps of "
-            f"{label(p['step'])} mm; {label(default[name])} mm if you leave it out"
+            f"{label(p['step'])} mm; default {label(default[name])} mm"
         )
     fixed = {n: v for n, v in default.items() if n not in problem["parameters"]}
     if fixed:
@@ -778,22 +833,41 @@ def show_brief(run: Run, args: argparse.Namespace) -> list[str]:
         f"  fillet, body and net section stress: each at most {strength / factor:g} MPa "
         f"(yield, {strength:g} MPa, over a safety factor of {factor:g})",
         "The net section is the flange's cross-section at the screw holes. The body is all but "
-        f"what is within {hole:g} mm of a screw hole's axis or {wall:g} mm of the wall. It "
-        "includes the fillet, so the fillet and body stresses are often equal: the highest "
-        "stress in the body is then on the fillet.",
+        f"what is within {hole:g} mm of a screw hole's axis or {wall:g} mm of the wall; it "
+        "includes the fillet.",
         "",
         f"Attempts left: {run.left()} of {problem['max_attempts']}.",
         *show_costs(problem, args.as_tools),
         "",
-        *(show_tools(problem) if args.as_tools else show_commands(problem, args)),
+        *(show_tools() if args.as_tools else show_commands(problem, args)),
         "",
         "You can submit once, and that closes the run. The submitted design is then solved on "
-        f"two finer meshes: between them its deflection must change by less than "
-        f"{100 * CONVERGED:g}% and each stress by less than {100 * CONVERGED_STRESS:g}%, and "
-        "each must still be within its limit with that change added.",
+        f"two finer meshes ({sizes} mm) and must pass on both. Between them, deflection must "
+        f"change by less than {100 * CONVERGED:g}% and each stress by less than "
+        f"{100 * CONVERGED_STRESS:g}%, as a share of the finer mesh's value, and the finer "
+        "mesh's value plus that change, whichever way it went, must be within its limit.",
     ]
     if run.submitted():
         lines += ["", f"Attempt {run.submitted()['attempt']} is submitted: this run is closed."]
+    return lines
+
+
+def show_setup(problem: dict, about: dict) -> list[str]:
+    """How the part lies and is held, from the problem file, and the material's values, from
+    the library. Either may be missing: an older problem file, or a stand-in for the tools."""
+    lines = []
+    for paragraph in problem.get("setup", "").split("\n\n"):
+        if paragraph.strip():
+            lines += ["", " ".join(paragraph.split())]
+    material = about.get("material")
+    if material:
+        lines += [
+            "",
+            f"Material: {material['name']}. Young's modulus "
+            f"{material['stiffness_gpa']:g} GPa, Poisson's ratio {material['poissons_ratio']:g}, "
+            f"density {material['density_kg_m3']:g} kg per m3 and yield "
+            f"{material['yield_mpa']:g} MPa.",
+        ]
     return lines
 
 
@@ -804,43 +878,40 @@ def show_costs(problem: dict, as_tools: bool) -> list[str]:
     meshes = f"{label(problem['confirm_mesh_mm'][0])} mm instead of {label(problem['mesh_mm'])} mm"
     return [
         f"  {design} uses one for each new design, also if it ends in an error or is "
-        "interrupted. Values that already have a result give it again, free.",
-        f"  An error is kept: the same values give it again, free. {retry} solves them again "
-        "and uses another attempt.",
-        "  A fault of the computer, not of the design, is free: try the same values again. "
-        f"After {FAULTS} in a row nothing more is solved: stop, and tell the maintainer.",
-        "  mass is free. It gives a design's exact mass without solving it, and says nothing "
-        "about whether the design passes.",
-        "  check uses one. It solves a passing attempt again on a finer mesh "
-        f"({meshes}), and shows how much each value changes and whether each limit still "
-        "holds with the change added. That is an indication, not the final test. The attempt "
-        "stays a pass whatever it says. Asking again is free.",
+        "interrupted. Asking for a result again is free.",
+        f"  After an error, {retry} solves the same values again and uses another attempt.",
+        "  A fault of the computer, not of the design, is free: try again. "
+        f"After {FAULTS} in a row, stop and tell the maintainer.",
+        f"  mass is free, for up to {MASSES} designs at once. It doesn't say whether a design "
+        "passes.",
+        f"  check uses one; asking again is free. It solves a passing attempt on a finer mesh "
+        f"({meshes}) and compares the two by the final test's rules, below. It is an "
+        "indication: the attempt stays a pass whatever it says.",
         "  Anything refused is free.",
     ]
 
 
 DOES = {
     "brief": "this text, with the attempts left",
-    "mass": "one design's mass, without a solve",
+    "mass": "the mass of one design or of several, without a solve",
     "try": "build, solve and judge one design",
-    "check": "a passing attempt again on a finer mesh",
+    "check": "solve a passing attempt again on a finer mesh",
     "history": "every attempt and check so far",
     "submit": "your final answer, the number of a passing attempt",
 }
 WAIT = "(a try takes from half a minute to a few minutes, a check longer; wait for it to end):"
 
 
-def show_tools(problem: dict) -> list[str]:
-    """The brief's list of tools, for an agent that has no command line."""
-    names = " and ".join(problem["parameters"])
-    values = f"Give the values of {names}; one you leave out keeps its default"
-    takes = {"mass": values, "try": f"{values}. Add a note that says why"}
-    takes |= dict.fromkeys(("check", "submit"), "Give the attempt's number")
-    lines = [f"Tools {WAIT}"]
-    for name, what in DOES.items():
-        tool = "try_design" if name == "try" else name
-        lines.append(f"  {tool}: {what}." + (f" {takes[name]}." if name in takes else ""))
-    return lines
+def show_tools() -> list[str]:
+    """The brief's part on tools, for an agent that has no command line. It is short because
+    the server describes each tool, and because some clients cut a result of over about 3,600
+    characters."""
+    return [
+        "Tools: brief (this text), mass, try_design, check, wait, history and submit. A try "
+        "takes from half a minute to a few minutes, a check longer. One that takes long "
+        "answers STILL RUNNING: then keep calling wait. A value you leave out keeps its "
+        "default. try_design needs a note that says why you try it.",
+    ]
 
 
 def show_commands(problem: dict, args: argparse.Namespace) -> list[str]:
@@ -850,8 +921,9 @@ def show_commands(problem: dict, args: argparse.Namespace) -> list[str]:
     if args.program:
         shared += ["--program", args.program.resolve()]
     usage = " ".join(f"--set {n}=VALUE" for n in problem["parameters"])
+    several = ",".join(f"{n}=VALUE" for n in problem["parameters"])
     for command, rest in (
-        ("mass", usage),
+        ("mass", f"{usage}   (or, for several: --design {several} --design ...)"),
         ("try", f'{usage} --note "why"'),
         ("check", "ATTEMPT"),
         ("history", ""),
@@ -929,9 +1001,61 @@ def do_try(run: Run, args: argparse.Namespace, tools) -> Answer:
 
 
 def do_mass(run: Run, args: argparse.Namespace, tools) -> Answer:
-    """A design's mass, as a solve would log it. It uses no attempt."""
+    """A design's mass, as a solve would log it, or several designs'. It uses no attempt."""
     run.refuse_if_closed()
+    if args.design:
+        return do_masses(run, args, tools)
     values = chosen(args.set, run.problem, run.about["defaults"])
+    entry, known = weigh(run, values, tools)
+    data = entry | {"attempts_left": run.left()}
+    if entry["outcome"] != "ok":
+        return 1, [f"No mass for {said(values)}, {no_mass(entry)}", "No attempt used"], data
+    lines = [f"Mass of {said(values)}: {entry['mass_g']:.2f} g (no attempt used)"]
+    if known:
+        lines[0] += f", from attempt {known['attempt']}, a {known['outcome']}"
+    best = run.lightest()
+    if best and best["values"] != values:
+        lines.append(f"It is {against(entry['mass_g'], False, best)}")
+    lines.append("A mass says nothing about whether the design passes: only a try does")
+    return 0, lines, data
+
+
+def do_masses(run: Run, args: argparse.Namespace, tools) -> Answer:
+    """Several designs' masses, a line for each. One that can't be had, or whose values are
+    refused, says so on its line and doesn't lose the others."""
+    if args.set:
+        raise Refusal("give --set for one design or --design for several, not both")
+    if len(args.design) > MASSES:
+        raise Refusal(f"{len(args.design)} designs are more than the {MASSES} that one call takes")
+    lines, entries = [], []
+    for text in args.design:
+        settings = [s for s in text.split(",") if s.strip()]
+        try:
+            values = chosen(settings, run.problem, run.about["defaults"])
+        except Refusal as exc:
+            entries.append(run.add("refusal", command="mass", design=text, reason=str(exc)))
+            lines.append(f"  {', '.join(s.strip() for s in settings)}: refused, {exc}")
+            continue
+        entry, _ = weigh(run, values, tools)
+        entries.append(entry)
+        mass = f"{entry['mass_g']:.2f} g" if entry["outcome"] == "ok" else no_mass(entry)
+        lines.append(f"  {said(values)}: {mass}")
+    count = sum(e.get("outcome") == "ok" for e in entries)
+    lines.insert(0, f"Masses of {count} of {len(entries)} designs (no attempt used):")
+    best = run.lightest()
+    if best:
+        lines.append(f"Lightest pass: attempt {best['attempt']}, {best['row']['mass_g']:.2f} g")
+    lines.append("A mass says nothing about whether a design passes: only a try does")
+    return int(not count), lines, {"masses": entries, "attempts_left": run.left()}
+
+
+def no_mass(entry: dict) -> str:
+    what = "a fault of the computer" if entry["outcome"] == "fault" else "an error"
+    return f"{what}: {one_line(entry['reason'])}"
+
+
+def weigh(run: Run, values: dict, tools) -> tuple[dict, dict | None]:
+    """One design's mass, logged: the log's entry, and the solved attempt it is from, if any."""
     about = {"values": values, "outcome": "ok", "reason": None, "mass_g": None, "attempt": None}
     same = (a for a in run.attempts() if a["values"] == values)
     known = next((a for a in same if a["outcome"] in ("pass", "fail")), None)
@@ -949,20 +1073,7 @@ def do_mass(run: Run, args: argparse.Namespace, tools) -> Answer:
             about["mass_g"] = mass
         except Exception as exc:  # as in `solved`
             about["reason"], about["outcome"] = blame(exc)
-    entry = run.add("mass", **about, seconds=round(time.perf_counter() - start, 2))
-    data = entry | {"attempts_left": run.left()}
-    if entry["outcome"] != "ok":
-        what = "a fault of the computer" if entry["outcome"] == "fault" else "an error"
-        line = f"No mass for {said(values)}, {what}: {one_line(entry['reason'])}"
-        return 1, [line, "No attempt used"], data
-    lines = [f"Mass of {said(values)}: {entry['mass_g']:.2f} g (no attempt used)"]
-    if known:
-        lines[0] += f", from attempt {known['attempt']}, a {known['outcome']}"
-    best = run.lightest()
-    if best and best["values"] != values:
-        lines.append(f"It is {against(entry['mass_g'], False, best)}")
-    lines.append("A mass says nothing about whether the design passes: only a try does")
-    return 0, lines, data
+    return run.add("mass", **about, seconds=round(time.perf_counter() - start, 2)), known
 
 
 def do_check(run: Run, args: argparse.Namespace, tools) -> Answer:
@@ -1060,7 +1171,7 @@ def do_confirm(run: Run, args: argparse.Namespace, tools) -> Answer:
     entry |= {"changes": {}, "over": []}
     limits = run.problem["deflection_limit_mm"], run.problem["safety_factor"]
     for mesh in run.problem["confirm_mesh_mm"]:
-        row, wrong, _ = solved(run, tools, sent["values"], mesh, folder)
+        row, wrong, _ = solved(run, tools, sent["values"], mesh, folder, CONFIRM_S)
         entry["rows"].append(row)
         if not wrong:
             judged = verdict(row, run.problem)["requirements"]
@@ -1109,7 +1220,7 @@ def answer_confirm(entry: dict, run: Run) -> Answer:
 
 COMMANDS = {
     "brief": (do_brief, "the problem in words, and how to use the other commands"),
-    "mass": (do_mass, "one design's mass, without solving it; uses no attempt"),
+    "mass": (do_mass, "the mass of one design or several, without solving; uses no attempt"),
     "try": (do_try, "build, solve, judge and log one design"),
     "check": (do_check, "a passing attempt again on a finer mesh; uses an attempt"),
     "history": (do_history, "every attempt, and the lightest pass so far"),
@@ -1132,6 +1243,9 @@ def arguments(argv: Sequence[str] | None) -> argparse.Namespace:
             add("--as-tools", action="store_true", help="name tools instead of command lines")
         if name in ("mass", "try"):
             add("--set", action="append", default=[], metavar="NAME=VALUE", help="a value")
+        if name == "mass":
+            several = f"one of several designs, up to {MASSES}, instead of --set"
+            add("--design", action="append", default=[], metavar="NAME=VALUE,...", help=several)
         if name == "try":
             add("--note", default="", help="why you try this, for the log")
             again = "solve values that ended in an error again, for another attempt"
@@ -1162,7 +1276,7 @@ def perform(args: argparse.Namespace, tools) -> Answer:
             run = Run(folder, given)
             return command(run, args, tools)
         except (Refusal, SweepError) as exc:
-            given_ = ("set", "note", "retry", "attempt")
+            given_ = ("set", "design", "note", "retry", "attempt")
             asked = {k: getattr(args, k) for k in given_ if hasattr(args, k)}
             record(log, {"command": args.command, **asked, "reason": str(exc)})
             raise

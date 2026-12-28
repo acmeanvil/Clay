@@ -1,0 +1,69 @@
+# A design problem for ../attempt.py: a bracket with a tapered arm and a lightening hole in it.
+# Sizes are in mm. Everything here is fixed for a run. Two problem files share this part and
+# differ only in their limits.
+
+brief = """
+Design an L-shaped wall bracket in aluminium 6061-T6, held by two M5 steel screws, with a load
+on the end of its arm. You choose the six values t, a, s, r, d and p;
+every combination within the ranges can be built. Make the bracket as light as you can within
+every limit.
+"""
+
+setup = """
+Axes, in mm: x points out from the wall, which is the plane x = 0; y runs across the bracket,
+from 0 to 30; z up, from the flange's bottom at z = 0. The flange fills x from 0 to t and is
+60 mm tall. The arm ends at x = 80 mm, and its end face carries the load, spread evenly. Its
+top is flat, at z = a. Its underside is flat at z = 0 from the flange to x = s, then slopes up
+straight to leave the arm 3 mm thick at its end. A fillet of radius r rounds the inside
+corner. The arm's hole, of diameter d, goes through along z, with
+its axis at x = p, y = 15.
+
+The screw holes go through the flange along x, 5.5 mm in diameter, at z = 45 mm, at y = 8 and
+y = 22 mm. Each screw is a steel rod 5 mm in diameter that holds its hole to a point fixed in
+the wall, with no preload. The wall pushes on the flange, but does not pull on it or rub.
+"""
+
+script = "../../../examples/l_bracket_tapered.rhai"  # from this file's folder
+force_down_n = 1000.0  # in all, spread over the arm's end face
+deflection_limit_mm = 0.95  # the largest downward deflection of that face
+safety_factor = 2.0  # on yield, for the judged stresses
+mesh_mm = 2.0  # for attempts; the fillet is meshed at half of it
+confirm_mesh_mm = [1.4, 1.0]  # for `confirm`, the finest last
+max_attempts = 20  # about three for each value, with one or two for checks
+
+# One table for each parameter that may change.
+[parameters.t]
+what = "thickness of the flange"
+min = 6.0  # thinner ones can solve slowly
+max = 9.0
+step = 0.25
+
+[parameters.a]
+what = "thickness of the arm before its underside slopes"
+min = 8.0
+max = 13.0
+step = 0.25
+
+[parameters.s]
+what = "where the underside starts to slope, from the wall"
+min = 44.0
+max = 74.0
+step = 2.0
+
+[parameters.r]
+what = "radius of that fillet"
+min = 2.0
+max = 26.0
+step = 1.0
+
+[parameters.d]
+what = "diameter of the hole through the arm"
+min = 6.0
+max = 20.0
+step = 2.0
+
+[parameters.p]
+what = "the axis of that hole, from the wall"
+min = 48.0
+max = 68.0
+step = 2.0

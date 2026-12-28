@@ -51,6 +51,9 @@ FIXED, LOADED = "flange/-x", "arm/+x"  # with screws, FIXED is the face against 
 FORCE_N = (0.0, 0.0, -200.0)
 FILLET = "fillet/round"
 FILLET_MESH = 0.5  # the fillet's mesh size, as a share of the mesh size
+# The flat faces the fillet runs between, by leg. Its stress peaks toward each, so the
+# highest on the half nearer each is recorded too, never judged.
+FILLET_SIDES = {"flange": "flange/+x", "arm": "arm/+z"}
 
 SCREW_WALLS = ("hole_1/wall", "hole_2/wall")
 SCREW_DIAMETER_MM = 5.0
@@ -339,11 +342,13 @@ def solve_package(
     force_n: Sequence[float],
     hold: str = "screws",
     preload_n: float | None = None,
+    timeout_s: float | None = None,
 ) -> dict:
     """Solve a loaded package on one mesh; the row for it, all but its `seconds`.
 
     `about` is what the package's names and volumes say (see `Solver.package`), and
-    `thickness` sets the screws' length."""
+    `thickness` sets the screws' length. `timeout_s` is how long CalculiX may run, if not
+    load.py's own limit."""
     from load import DIRECT_SOLVERS, solve
 
     screws = None
@@ -358,6 +363,8 @@ def solve_package(
             preload_n=preload_n,
         )
     fillet = FILLET if FILLET in package.selections else None
+    sides = fillet and all(name in package.normals for name in FILLET_SIDES.values())
+    limit = {} if timeout_s is None else {"timeout_s": timeout_s}
     found = solve(
         package,
         FIXED,
@@ -369,6 +376,8 @@ def solve_package(
         screws=screws,
         fillet=fillet,
         fillet_mesh_mm=mesh * FILLET_MESH if fillet else None,
+        fillet_sides=FILLET_SIDES if sides else None,
+        **limit,
     )
     if found.get("hold", hold) != hold:
         raise ValueError(f"asked to hold by {hold}, but solved held {found['hold']}")
@@ -384,6 +393,8 @@ def solve_package(
         "mean_down_mm": -moved["mean"][2],
         # NaN for one the solver left out, which never passes; None stays None.
         **{f"stress_{n}_mpa": stress.get(n, math.nan) for n in (*STRESSES, "peak")},
+        # The fillet's stress on the half nearer each leg; None for a part without one.
+        "stress_fillet_halves_mpa": stress.get("fillet_halves"),
         "stress_body_at_mm": stress.get("body_at_mm"),
         "stress_peak_at_mm": stress.get("peak_at_mm"),
         "yield_mpa": found.get("yield_mpa"),

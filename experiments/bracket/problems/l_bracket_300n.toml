@@ -8,6 +8,21 @@ from the wall. A load presses down on the end of the arm. Make the bracket as li
 can while it stays stiff enough and strong enough.
 """
 
+setup = """
+The bracket is an L seen from the side. The flange stands upright with its back face on the
+wall, and the arm lies level along the flange's lower end. Axes: x points out from the wall, y
+runs across the width and z up. The origin is a lower back corner: the wall is the plane
+x = 0, the arm's underside is z = 0, and the part lies between y = 0 and y = 30 mm.
+The flange and the arm have the same thickness.
+The fillet rounds the inside corner, where the flange's front face meets the arm's top face.
+The arm's end face, at x = 80 mm, carries the load, spread evenly over it.
+
+The two screw holes go through the flange along x. They are 5.5 mm in diameter, at
+z = 45 mm, at y = 8 and y = 22 mm. Each screw is a steel rod 5 mm in diameter that holds its
+hole to a point fixed in the wall, with no preload. The wall pushes on the flange's back face
+where they touch, but does not pull on it or rub against it.
+"""
+
 script = "../../../examples/l_bracket.rhai"  # from this file's folder
 force_down_n = 300.0  # in all, spread over the arm's end face
 deflection_limit_mm = 0.5  # the largest downward deflection of that face

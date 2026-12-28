@@ -505,7 +505,42 @@ def test_wrong_screws_are_refused_before_meshing(package, tmp_path, screws, said
 
 
 @pytest.mark.parametrize(
-    "options", [{"hold": "glue"}, {"screws": Screws(HOLES, 13)}, {"fillet_mesh_mm": 1.0}]
+    ("corner", "radius", "out", "up"),
+    [((6, 0, 9), 4, (1, 0, 0), (0, 0, 1)), ((-3, 5, 40), 2, (0, -1, 0), (-1, 0, 0))],
+)
+def test_a_fillets_halves_are_the_points_nearest_each_side(corner, radius, out, up):
+    """A fillet between a flange's front (x = 6) and an arm's top (z = 9), and another
+    somewhere else that lies another way: nothing is fixed for one bracket."""
+    corner, out, up = (np.array(v, float) for v in (corner, out, up))
+    angles = np.radians([0, 30, 44, 45, 46, 60, 90])  # from the flange's face to the arm's
+    centre = corner + radius * (out + up)
+    xyz = centre - radius * (np.outer(np.cos(angles), out) + np.outer(np.sin(angles), up))
+    planes = {"flange": (corner + 7 * up, out), "arm": (corner + 20 * out, -up)}
+    near = load.nearest_plane(xyz / 1000, {k: (p / 1000, n) for k, (p, n) in planes.items()})
+    assert near["flange"].tolist() == [True, True, True, True, False, False, False]
+    assert near["arm"].tolist() == [False, False, False, True, True, True, True]
+
+
+def test_a_run_is_stopped_after_an_hour_unless_told():
+    import inspect
+
+    assert inspect.signature(solve).parameters["timeout_s"].default == load.TIMEOUT_S == 3600
+
+
+FILLET_SIDES = {"flange": "flange/+x", "arm": "arm/+z"}
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"hold": "glue"},
+        {"screws": Screws(HOLES, 13)},
+        {"fillet_mesh_mm": 1.0},
+        {"fillet_sides": FILLET_SIDES},  # without a fillet
+        {"fillet": "arm/+y", "fillet_sides": FILLET_SIDES | {"arm": "holes"}},  # not flat
+        {"fillet": "arm/+y", "fillet_sides": FILLET_SIDES | {"arm": "flange/+x"}},  # one face twice
+        {"fillet": "arm/+y", "fillet_sides": {"arm": "arm/+z"}},  # one side only
+    ],
 )
 def test_other_wrong_options_are_refused_before_meshing(package, tmp_path, options):
     with pytest.raises(PackageError) as caught:

@@ -13,7 +13,6 @@ import os
 import subprocess
 import sys
 import tempfile
-import time
 from pathlib import Path
 
 import anyio
@@ -21,7 +20,9 @@ import design_server
 import pytest
 from mcp import Client, StdioServerParameters
 
-TOOLS = ["brief", "mass", "try_design", "check", "history", "submit"]
+TOOLS = ["brief", "mass", "try_design", "check", "wait", "history", "submit"]
+QUICK = ["brief", "history"]  # what the stand-in doesn't sleep in, when told so
+TRY = {"values": {"t": 7}, "note": "why"}
 
 # It does what its problem file says, and writes down how it was called.
 STAND_IN = r"""
@@ -39,14 +40,15 @@ def note(**what):
 
 note(event="start", argv=sys.argv[1:], time=time.time(), stdin=sys.stdin.read(),
      encoding=os.environ.get("PYTHONIOENCODING"))
-time.sleep(do.get("sleep", 0))
+if sys.argv[1] not in do.get("quick", []):
+    time.sleep(do.get("sleep", 0))
 sys.stderr.write(do.get("stderr", ""))
 sys.stderr.flush()
 os.write(2, do.get("raw_stderr", "").encode())
 sys.stdout.buffer.write(do.get("bytes", "").encode("latin-1"))
 sys.stdout.buffer.flush()
 print(do.get("stdout", "done") * do.get("times", 1), end="", flush=True)
-note(event="end", time=time.time())
+note(event="end", time=time.time(), command=sys.argv[1])
 sys.exit(do.get("code", 0))
 """
 
@@ -75,6 +77,27 @@ class Bench:
 
         return anyio.run(go)
 
+    def talk(self, steps, wait: float = 0.3) -> list[tuple[bool, str]]:
+        """Each step's answer: a tool and its arguments, or a function to call between."""
+        loop = self.loop(wait=wait)
+
+        async def go():
+            said = []
+            async with Client(design_server.make_server(loop)) as client:
+                for step in steps:
+                    if callable(step):
+                        step(loop)
+                    else:
+                        answer = await client.call_tool(*step)
+                        said.append((answer.is_error, answer.content[0].text))
+            return said
+
+        try:
+            return anyio.run(go)
+        finally:
+            if loop.job:
+                loop.job.thread.join()
+
     def call(self, tool: str, arguments: dict | None = None) -> tuple[bool, str]:
         (answer,) = self.calls(tool, arguments or {})
         return answer.is_error, answer.content[0].text
@@ -84,7 +107,7 @@ class Bench:
         lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
         return [e for e in map(json.loads, lines) if e["event"] == event]
 
-    def stdio(self) -> list[str]:
+    def stdio(self, *more: str) -> list[str]:
         """The arguments that start the server as a process of its own."""
         code = (
             "import sys, pathlib, design_server\n"
@@ -92,7 +115,7 @@ class Bench:
             "sys.exit(design_server.main(sys.argv[2:], pathlib.Path(sys.argv[1])))"
         )
         where = ["--problem", str(self.problem), "--run", str(self.run)]
-        return ["-c", code, str(self.script), *where]
+        return ["-c", code, str(self.script), *where, *more]
 
 
 @pytest.fixture
@@ -103,7 +126,7 @@ def bench(tmp_path):
 # --- what is passed on --------------------------------------------------------------------
 
 
-def test_the_tools_are_the_six(bench):
+def test_the_tools_are_the_seven(bench):
     async def go():
         async with Client(design_server.make_server(bench.loop())) as client:
             return (await client.list_tools()).tools
@@ -128,6 +151,12 @@ NOTE = "--retry \"quoted\" 'single' %PATH% & | ^ \\\n second line\r\n\tæøå Ω
         ("brief", {}, "brief", ["--as-tools"]),
         ("mass", {"values": {}}, "mass", []),
         ("mass", {"values": {"t": 7}}, "mass", ["--set=t=7.0"]),
+        (
+            "mass",
+            {"designs": [{"t": 7, "r": 2.5}, {}, {"r": 1}]},
+            "mass",
+            ["--design=t=7.0,r=2.5", "--design=", "--design=r=1.0"],
+        ),
         (
             "try_design",
             {"values": {"t": 7.25, "r_2": -1e-7}, "note": NOTE},
@@ -172,7 +201,14 @@ def test_the_program_is_passed_on(bench):
         ("mass", {"values": {"t": None}}, "finite number"),
         ("mass", {"values": '{"t": 7}'}, "must be an object"),
         ("mass", {"values": [7]}, "must be an object"),
-        ("mass", {}, "needs the argument values"),
+        ("mass", {}, "mass needs values, for one design, or designs"),
+        ("mass", {"values": {"t": 7}, "designs": [{"t": 7}]}, "not both"),
+        ("mass", {"designs": []}, "a list of 1 to 20 designs"),
+        ("mass", {"designs": [{"t": 7}] * 21}, "a list of 1 to 20 designs"),
+        ("mass", {"designs": {"t": 7}}, "a list of 1 to 20 designs"),
+        ("mass", {"designs": [{"t": 7}, 7]}, "each of designs must be an object"),
+        ("mass", {"designs": [{"t": "7"}, {"--json": 1}]}, "design 2 of the list: refused"),
+        ("wait", {"seconds": 5}, "unknown argument 'seconds'"),
         ("try_design", {"values": {}}, "needs the argument note"),
         ("try_design", {"values": {}, "note": 3}, "note must be text"),
         ("try_design", {"values": {}, "note": "a\0b"}, "can't be passed on"),
@@ -326,6 +362,127 @@ def test_a_cancelled_call_lets_its_child_finish_before_the_next(bench):
     anyio.run(go)
     ends = [e["time"] for e in bench.events("end")]
     assert len(ends) == 2 and bench.events("start")[1]["time"] >= ends[0]
+
+
+# --- solves that outlast a call -----------------------------------------------------------
+
+
+def test_a_long_solve_answers_still_running_and_wait_gives_its_result(bench):
+    bench.does(sleep=3.0, quick=QUICK, stdout="PASS")
+    said = bench.talk([("wait", {}), ("try_design", TRY), ("history", {}), ("brief", {})])
+    assert said[0] == (False, said[0][1]) and "Nothing is running, and nothing has" in said[0][1]
+    error, text = said[1]
+    assert not error and text.startswith("STILL RUNNING: try_design of t = 7 has run for ")
+    assert "not an error" in text and "Call wait" in text and len(text) < 400
+    assert said[2:] == [(False, "PASS")] * 2
+    # history and brief answered while the solve ran, and nothing ran twice.
+    ends = {e["command"]: e["time"] for e in bench.events("end")}
+    assert ends["history"] < ends["brief"] < ends["try"]
+    assert [e["argv"][0] for e in bench.events()] == ["try", "history", "brief"]
+
+
+def test_wait_waits_again_and_then_gives_the_last_result_again(bench):
+    bench.does(sleep=1.0, quick=QUICK, stdout="Attempt 1\nPASS")
+    said = bench.talk([("check", {"attempt": 1}), *[("wait", {})] * 12], wait=0.2)
+    texts = [text for _, text in said]
+    running = [text for text in texts if text.startswith("STILL RUNNING: check of attempt 1")]
+    assert not any(error for error, _ in said)
+    assert texts.index("Attempt 1\nPASS") == len(running) >= 3  # the call, and two waits or more
+    again = "Nothing is running. The last result, of check of attempt 1, again:\nAttempt 1\nPASS"
+    assert set(texts[len(running) + 1 :]) == {again}
+    assert len(bench.events()) == 1 and len(bench.events("end")) == 1
+
+
+def test_wait_passes_on_a_refusal_or_an_error_as_it_was(bench):
+    bench.does(sleep=0.6, code=2, stdout="Refused, no attempt used: no attempts left")
+    patient = lambda loop: setattr(loop, "patience", 30)  # noqa: E731
+    said = bench.talk([("try_design", TRY), patient, ("wait", {}), ("wait", {})], wait=0.1)
+    assert said[0][0] is False and "STILL RUNNING" in said[0][1]
+    assert said[1] == (True, "Refused, no attempt used: no attempts left")
+    assert said[2][0] is True and said[2][1].endswith(said[1][1])
+
+
+def test_the_same_call_again_waits_for_the_one_that_runs(bench):
+    bench.does(sleep=1.5, quick=QUICK, stdout="PASS")
+    patient = lambda loop: setattr(loop, "patience", 30)  # noqa: E731
+    same = {"values": {"t": 7.0}, "note": "asked again", "retry": False}
+    said = bench.talk([("try_design", TRY), ("try_design", same), patient, ("try_design", same)])
+    assert [text[:13] for _, text in said] == ["STILL RUNNING", "STILL RUNNING", "PASS"]
+    (started,) = bench.events()  # never a second solve
+    assert started["argv"][-1] == "--note=why"
+
+
+def test_another_call_that_needs_the_lock_is_refused_while_a_solve_runs(bench):
+    bench.does(sleep=1.5, quick=QUICK, stdout="PASS")
+    others = [
+        ("try_design", {"values": {"t": 8}, "note": ""}),
+        ("try_design", TRY | {"retry": True}),
+        ("check", {"attempt": 1}),
+        ("mass", {"values": {"t": 7}}),
+        ("mass", {"designs": [{"t": 7}]}),
+        ("submit", {"attempt": 1}),
+    ]
+    said = bench.talk([("try_design", TRY), *others, ("history", {})])
+    for error, text in said[1:-1]:
+        assert error and text.startswith("Refused, no attempt used: try_design of t = 7 is still")
+        assert "Call wait" in text
+    assert said[-1] == (False, "PASS")
+    assert [e["argv"][0] for e in bench.events()] == ["try", "history"]
+
+
+def test_a_bad_design_in_a_list_does_not_lose_the_others(bench):
+    bench.does(stdout="Masses of 2 of 2 designs")
+    designs = [{"t": 7}, {"t": "7"}, {"t": 8}, {"--json": 1}]
+    (said,) = bench.talk([("mass", {"designs": designs})])
+    assert said == (
+        False,
+        "Masses of 2 of 2 designs\n"
+        "  design 2 of the list: refused, the value of t must be a finite number\n"
+        "  design 4 of the list: refused, '--json' is not a parameter name",
+    )
+    assert bench.events()[0]["argv"][-2:] == ["--design=t=7.0", "--design=t=8.0"]
+
+
+def test_a_client_that_goes_away_after_still_running_loses_nothing(bench):
+    """A real server process: the solve outlasts the call and then the client."""
+    bench.does(sleep=2.0)
+    server = subprocess.Popen(
+        [sys.executable, *bench.stdio("--wait", "0.3")],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        cwd=design_server.HERE,
+        encoding="utf-8",
+    )
+    try:
+        hello = {"protocolVersion": "2025-06-18", "capabilities": {}}
+        hello["clientInfo"] = {"name": "test", "version": "0"}
+        for message in (
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": hello},
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/call"}
+            | {"params": {"name": "try_design", "arguments": TRY}},
+        ):
+            server.stdin.write(json.dumps(message) + "\n")
+            server.stdin.flush()
+        assert json.loads(server.stdout.readline())["id"] == 1
+        answer = json.loads(server.stdout.readline())
+        assert answer["id"] == 2 and not answer["result"].get("isError")
+        assert "STILL RUNNING" in answer["result"]["content"][0]["text"]
+        server.stdin.close()
+        assert bench.events("end") == []
+        server.wait(timeout=15)
+    finally:
+        server.kill()
+        server.stdout.close()
+    assert len(bench.events("end")) == 1 and len(bench.events()) == 1
+
+
+def test_the_wait_must_be_above_zero(bench, capsys):
+    where = ["--problem", str(bench.problem), "--run", str(bench.run), "--wait", "0"]
+    with pytest.raises(SystemExit):
+        design_server.main(where, bench.script)
+    assert "--wait must be above zero" in capsys.readouterr().err
 
 
 # --- the real process ---------------------------------------------------------------------

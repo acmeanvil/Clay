@@ -32,6 +32,8 @@ ROW = {
 }
 T = '[parameters.t]\nmin = 4\nmax = 10\nstep = 0.25\nwhat = "thickness"\n'
 R = "[parameters.r]\nmin = 1\nmax = 8\nstep = 1\n"
+MATERIAL = {"name": "Aluminium 6061-T6", "stiffness_gpa": 68.9, "poissons_ratio": 0.33}
+MATERIAL |= {"density_kg_m3": 2700.0, "yield_mpa": YIELD}
 
 
 class StandIn:
@@ -39,7 +41,7 @@ class StandIn:
     default 7 mm and up passes, and the mass is 10 g for each mm of t and 1 g for each of r."""
 
     def __init__(self, change=lambda values, mesh: {}):
-        self.change, self.calls = change, []
+        self.change, self.calls, self.limits = change, [], []
 
     def ready(self):
         pass
@@ -47,13 +49,14 @@ class StandIn:
     def read(self, script, folder):
         t = {"name": "t", "default": 8.0, "min": 3.0, "max": 12.0, "unit": "mm"}
         r = {"name": "r", "default": 3.0, "min": 1.0, "max": 8.0, "unit": "mm"}
-        return {"parameters": [t, r], "yield_mpa": YIELD}
+        return {"parameters": [t, r], "yield_mpa": YIELD, "material": MATERIAL}
 
     def mass(self, script, values, folder):
         return 10 * values["t"] + values["r"]
 
-    def solve(self, script, values, mesh, folder, down_n):
+    def solve(self, script, values, mesh, folder, down_n, timeout_s=None):
         self.calls.append((dict(values), mesh, down_n))
+        self.limits.append(timeout_s)
         row = ROW | {"mesh_mm": mesh, "mass_g": self.mass(script, values, folder)}
         row["largest_down_mm"] = 0.4 if values["t"] >= 7 else 0.6
         return row | self.change(values, mesh)
@@ -556,6 +559,51 @@ def test_a_mass_that_cannot_be_had_uses_no_attempt(bench, exc, outcome):
     assert bench("mass", "--set", "t=7")[0] == 0
 
 
+def test_masses_of_several_designs_in_one_call(bench):
+    bench.write(T + R, attempts=1)
+    bench("try", "--set", "t=8")
+    going = bench.tools.mass
+
+    def mass(script, values, folder):
+        if values["t"] == 9:
+            raise RuntimeError("no solid")
+        return going(script, values, folder)
+
+    bench.tools.mass = mass
+    designs = ("t=7,r=2", "t=7.1", "", " t = 9 , r = 1 ", "r=4,q=1", "t=8,r=3", "t=6")
+    code, text = bench("mass", *(a for d in designs for a in ("--design", d)))
+    assert code == 0 and text.splitlines() == [
+        "Masses of 4 of 7 designs (no attempt used):",
+        "  t = 7 mm, r = 2 mm: 72.00 g",
+        "  t=7.1: refused, t = 7.1 is off its step: it goes in steps of 0.25 mm from 4",
+        "  t = 8 mm, r = 3 mm: 83.00 g",
+        "  t = 9 mm, r = 1 mm: an error: RuntimeError: no solid",
+        "  r=4, q=1: refused, q is not a parameter; what may change: t, r",
+        "  t = 8 mm, r = 3 mm: 83.00 g",
+        "  t = 6 mm, r = 3 mm: 63.00 g",
+        "Lightest pass: attempt 1, 83.00 g",
+        "A mass says nothing about whether a design passes: only a try does",
+    ]
+    assert [e["mass_g"] for e in bench.log("mass")] == [72, 83, None, 83, 63]
+    assert len(bench.log("refusal")) == 2 and len(bench.tools.calls) == 1
+    data = bench.data("mass", "--design", "t=7", "--design", "t=5.1")
+    assert [m.get("mass_g") for m in data["masses"]] == [73, None]
+    assert data["attempts_left"] == 0
+
+
+def test_masses_that_all_fail_and_lists_that_are_refused(bench):
+    code, text = bench("mass", "--design", "t=3", "--design", "t=99")
+    assert code == 1 and "Masses of 0 of 2 designs" in text and text.count("refused") == 2
+    code, text = bench("mass", "--design", "t=7", "--set", "t=7")
+    assert code == 2 and "not both" in text
+    many = [a for t in range(21) for a in ("--design", f"t={4 + t * 0.25}")]
+    code, text = bench("mass", *many)
+    assert code == 2 and "21 designs are more than the 20" in text
+    code, text = bench("mass", *many[:40])
+    assert code == 0 and len(text.splitlines()) == 22 and len(text) < 1000
+    assert bench.data("history")["attempts_left"] == 12
+
+
 # --- checks on a finer mesh ---------------------------------------------------------------
 
 
@@ -696,8 +744,33 @@ def test_history_shows_the_trend(bench):
     bench("try", "--set", "t=7")
     bench("try", "--set", "t=6")
     text = bench("history")[1]
-    assert "73.00 g  0.4000 mm down  60.0 MPa  deflection governs, 80.0% of its limit" in text
-    assert "63.00 g  0.6000 mm down  60.0 MPa" in text
+    assert "judged stresses (fillet / body / net section) of each solved attempt" in text
+    line = "73.00 g  0.4000 mm down  60.0 / 60.0 / 30.0 MPa  deflection governs, 80.0% of its"
+    assert line in text and "63.00 g  0.6000 mm down  60.0 / 60.0 / 30.0 MPa" in text
+    assert all(len(line) <= 120 for line in text.splitlines())
+
+
+def test_history_shows_a_stress_that_is_absent_or_missing(bench):
+    bench.tools.change = lambda values, mesh: {
+        "stress_net_section_mpa": None,
+        "stress_body_mpa": math.nan,
+    }
+    bench("try", "--set", "t=7")
+    assert "0.4000 mm down  60.0 / no value / - MPa  body stress governs" in bench("history")[1]
+
+
+def test_both_fillet_peaks_are_shown_and_never_judged(bench):
+    halves = {"flange": 119.0, "arm": 250.0}  # over the limit, but only information
+    bench.tools.change = lambda values, mesh: {"stress_fillet_halves_mpa": halves}
+    code, text = bench("try", "--set", "t=7")
+    assert code == 0 and text.splitlines()[1] == "PASS"
+    said = "  fillet stress on each half, for information: 119.0 MPa toward the flange, "
+    assert said + "250.0 MPa toward the arm" in text.splitlines()
+    assert bench.log("try")[0]["row"]["stress_fillet_halves_mpa"] == halves
+    assert bench.log("try")[0]["verdict"]["requirements"]["fillet"]["value"] == 60
+    bench.tools.change = lambda values, mesh: {"stress_fillet_halves_mpa": None}
+    assert "each half" not in bench("try", "--set", "t=8")[1]
+    assert "each half" not in bench("try", "--set", "t=9")[1]  # nor for a row without them
 
 
 def test_the_log_of_the_first_run_reads_as_before(bench):
@@ -723,7 +796,7 @@ def test_the_log_of_the_first_run_reads_as_before(bench):
     assert [a["outcome"] for a in data["attempts"]] == [
         "error", "pass", "pass", "fail", "pass", "pass", "fail"
     ]  # fmt: skip
-    assert "87.84 g  0.4923 mm down  71.2 MPa" in bench("history")[1]
+    assert "87.84 g  0.4923 mm down  71.2 / 71.2 / " in bench("history")[1]
     write([e for e in events if e["event"] != "submit"])
     first = ("try", "--set", "t=10", "--set", "r=3")
     assert "already tried" in bench(*first)[1]
@@ -898,6 +971,14 @@ def test_confirm(bench, change, outcome, why, solves):
     assert [mesh for _, mesh, _ in bench.tools.calls] == [2.0, 1.4, 1.0][: 1 + solves]
     bench("confirm")  # an outcome stands; only an error is solved again
     assert len(bench.tools.calls) == 1 + solves * (1 + (outcome == "error"))
+    # Only `confirm` lets CalculiX run longer than load.py's hour.
+    assert bench.tools.limits[0] is None and set(bench.tools.limits[1:]) == {3 * 3600}
+
+
+def test_a_check_keeps_the_usual_time_limit(bench):
+    bench("try", "--set", "t=7")
+    bench("check", 1)
+    assert bench.tools.limits == [None, None]
 
 
 # --- the brief ----------------------------------------------------------------------------
@@ -908,13 +989,13 @@ def test_the_brief_has_every_limit_and_range(bench):
     code, text = bench("brief")
     assert code == 0 and "Make it light." in text
     for said in (
-        "t (thickness): 4 to 10 mm in steps of 0.25 mm; 8 mm if you leave it out",
-        "r: 1 to 8 mm in steps of 1 mm; 3 mm if you leave it out",
+        "t (thickness): 4 to 10 mm in steps of 0.25 mm; default 8 mm",
+        "r: 1 to 8 mm in steps of 1 mm; default 3 mm",
         "150 N",
         "at most 0.5 mm",
         "at most 120.5 MPa (yield, 241 MPa, over a safety factor of 2)",
         "Attempts left: 12 of 12",
-        "less than 2% and each stress by less than 5%",
+        "change by less than 2% and each stress by less than 5%",
         "--set t=VALUE --set r=VALUE",
         str(bench.run),
         str(bench.problem),
@@ -926,11 +1007,69 @@ def test_the_brief_has_every_limit_and_range(bench):
     assert bench.data("history")["attempts"][0]["values"] == {"t": 7, "r": 3}
 
 
+def test_the_brief_has_the_setup_the_material_and_the_rules(bench):
+    setup = 'setup = """\nUp is z. The wall\npushes.\n\nThe screws have no preload.\n"""\n'
+    bench.write(extra=setup)
+    text = bench("brief", "--as-tools")[1]
+    lines = text.splitlines()
+    assert lines[:5] == ["Make it light.", "", "Up is z. The wall pushes.", "", lines[4]]
+    assert lines[4] == "The screws have no preload."
+    for said in (
+        "Material: Aluminium 6061-T6. Young's modulus 68.9 GPa, Poisson's "
+        "ratio 0.33, density 2700 kg per m3 and yield 241 MPa.",
+        "two finer meshes (1.4 and 1 mm)",
+        "as a share of the finer mesh's",
+        "must pass on both",
+        "the finer mesh's value plus that change, whichever way it went",
+        "by the final test's rules",
+        "a note that says why",
+        "answers STILL RUNNING: then keep calling wait",
+        "up to 20 designs at once",
+    ):
+        assert said in text
+    assert "--design t=VALUE --design" in bench("brief")[1]
+
+
+def test_a_problem_file_may_leave_the_setup_out_but_not_empty(bench, tmp_path):
+    assert "setup" not in attempt.read_problem(bench.problem.read_bytes())
+    text = bench("brief")[1]
+    assert text.splitlines()[:3] == ["Make it light.", "", text.splitlines()[2]]
+    assert text.splitlines()[2].startswith("Material: ")
+    bench.run = tmp_path / "another"
+    bench.write(extra="setup = ' '\n")
+    code, text = bench("brief")
+    assert code == 2 and "setup must be text" in text
+
+
+def test_a_brief_without_the_materials_values(bench):
+    read = bench.tools.read
+    bench.tools.read = lambda *a: {k: v for k, v in read(*a).items() if k != "material"}
+    code, text = bench("brief")
+    assert code == 0 and "Material" not in text and "241 MPa" in text
+
+
+SHIPPED_ALL = sorted(path.stem for path in (attempt.HERE / "problems").glob("*.toml"))
+
+
+@pytest.mark.parametrize("name", SHIPPED_ALL)
+def test_the_shipped_setups_describe_the_model(name):
+    problem = attempt.read_problem((attempt.HERE / "problems" / f"{name}.toml").read_bytes())
+    setup = " ".join(problem["setup"].split())
+    for said in ("x = 0", "z up", "5.5 mm", "z = 45 mm", "y = 8 and y = 22 mm", "x = 80 mm"):
+        assert said in setup
+    assert "no preload" in setup and "does not pull" in setup and "rub" in setup
+    script = (attempt.HERE / "problems" / problem["script"]).read_text(encoding="utf-8")
+    for fact in ("[80, 30, ", "30, 60]", "8, 45]", "22, 45]", "2.75)"):  # where they are from
+        assert fact in script
+    assert sweep.SCREW_DIAMETER_MM == 5 and "5 mm in diameter" in setup
+    assert "/" not in setup and "\\" not in setup  # the brief as tools holds no path
+
+
 def test_the_brief_says_what_each_step_costs(bench):
     text = bench("brief")[1]
     for said in (
         "includes the fillet",
-        "--retry solves them again and uses another attempt",
+        "--retry solves the same values again and uses another attempt",
         "A fault of the computer, not of the design, is free",
         "mass is free",
         "check uses one",
@@ -944,8 +1083,9 @@ def test_the_brief_as_tools_names_tools_and_holds_no_path(bench):
     bench.write(T + R)
     code, text = bench("brief", "--as-tools")
     assert code == 0 and "4 to 10 mm in steps of 0.25 mm" in text
-    for tool in ("brief", "mass", "try_design", "check", "history", "submit"):
-        assert f"  {tool}: " in text
+    said = text.split("Tools: ")[1].split(". ")[0]
+    for tool in ("brief", "mass", "try_design", "check", "wait", "history", "submit"):
+        assert tool in said
     for path in (bench.run, bench.problem, attempt.HERE, sys.executable):
         assert str(path) not in text
     for hidden in ("/", "\\", ".py", ".toml", "--", "confirm", "resume", "PATH"):
@@ -997,7 +1137,7 @@ def test_the_problem_with_two_thicknesses(bench):
         "Attempts left: 15 of 15",
     ):
         assert said in text
-    assert text.count("8 mm if you leave it out") == 2 and "3 mm if you leave it out" in text
+    assert text.count("default 8 mm") == 2 and "default 3 mm" in text
     settings = ("--set", "a=9", "--set", "t=7", "--set", "r=4")
     assert "t = 7 mm, a = 9 mm, r = 4 mm" in bench("try", *settings)[1]
     assert bench.tools.calls == [({"t": 7, "a": 9, "r": 4}, 2, 300)]

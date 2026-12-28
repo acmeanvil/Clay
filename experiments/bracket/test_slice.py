@@ -409,13 +409,15 @@ def stand_in_load(monkeypatch, tmp_path):
 
     solve.fails = False
     solve.stress = {"fillet": 60.0, "body": 40.0, "net_section": None, "peak": 300.0}
+    solve.stress["fillet_halves"] = {"flange": 60.0, "arm": 55.0}
     monkeypatch.setattr(load, "solve", solve)
     monkeypatch.setattr(load, "Screws", SimpleNamespace, raising=False)
 
     def solver(hold="screws"):
         made = sweep.Solver(None, SCRIPT, tmp_path, hold=hold)
         about = {k: GOOD[k] for k in ("faces_named", "faces_matched", "volume_error")}
-        made.packages[7] = SimpleNamespace(selections={sweep.FILLET: None}), about
+        flat = dict.fromkeys(sweep.FILLET_SIDES.values(), (1.0, 0.0, 0.0))
+        made.packages[7] = SimpleNamespace(selections={sweep.FILLET: None}, normals=flat), about
         return made
 
     return solver, solve, calls
@@ -433,6 +435,29 @@ def test_what_the_solver_is_asked_for(stand_in_load, mesh, fillet_mesh):
     assert screws.ground_length_mm == 12 and screws.preload_n is None
     assert row["stress_fillet_mpa"] == 60 and row["stress_net_section_mpa"] is None
     assert row["contact_n"] is None
+    # Both of the fillet's peaks are passed on, and the usual time limit is load.py's.
+    assert call["fillet_sides"] == {"flange": "flange/+x", "arm": "arm/+z"}
+    assert row["stress_fillet_halves_mpa"] == {"flange": 60.0, "arm": 55.0}
+    assert "timeout_s" not in call and sweep.judge(row, 0.5, 2.0)["passes"]
+
+
+def test_a_part_without_a_fillet_or_its_sides_has_no_halves(stand_in_load):
+    solver, solve, calls = stand_in_load
+    solve.stress = solve.stress | {"fillet_halves": None}
+    made = solver()
+    made.packages[7][0].normals.clear()  # the sides aren't flat faces of this part
+    assert made(7, 2.0)["stress_fillet_halves_mpa"] is None
+    assert calls[0]["fillet_sides"] is None and calls[0]["fillet"] == "fillet/round"
+    made.packages[7][0].selections.clear()  # no fillet at all
+    assert made(7, 1.0)["stress_fillet_halves_mpa"] is None
+    assert calls[1]["fillet_sides"] is None and calls[1]["fillet"] is None
+
+
+def test_a_longer_time_limit_is_passed_on(stand_in_load):
+    solver, _, calls = stand_in_load
+    package, about = solver().package(7)
+    sweep.solve_package(package, about, 7, 2.0, "work", sweep.FORCE_N, timeout_s=10800)
+    assert calls[0]["timeout_s"] == 10800
 
 
 def test_the_solver_is_given_no_screws_for_a_rigid_back(stand_in_load):

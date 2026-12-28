@@ -10,19 +10,28 @@ folder and its log. With the server, it can be given these tools and nothing els
 | Tool | What it does | Cost |
 | --- | --- | --- |
 | `brief()` | the problem, what may change, the limits and the attempts left; the agent starts here | free |
-| `mass(values)` | the mass of a design, without a solve | free |
+| `mass(values)` or `mass(designs)` | the mass of one design, or of up to 20 at once, without a solve | free |
 | `try_design(values, note, retry=false)` | builds, solves, judges and logs one design | one attempt; half a minute to a few minutes |
 | `check(attempt)` | solves a passing attempt on a finer mesh | one attempt; longer than a try |
+| `wait()` | the result of the call that is still running, or the last one's again | free |
 | `history()` | every attempt, and the lightest pass | free |
 | `submit(attempt)` | the final answer, once; closes the run | free |
 
-`values` maps parameter names to numbers, such as `{"t": 7.5}`. A try of values that already
+`values` maps parameter names to numbers, such as `{"t": 7.5}`, and `designs` is a list of
+those. In a list, a design with a bad name or number is refused on its own line and the rest
+are still weighed. A try of values that already
 have a result gives it again, free; `retry` is for a design that ended in an error.
 
 Each tool runs one `attempt.py` command and returns its text. An attempt that ended in an
 error is a result that says ERROR; a refusal is a tool error. Unknown arguments, wrong types,
 names that aren't plain identifiers and numbers that aren't finite are refused before
-`attempt.py` starts. One command runs at a time, and a second call waits. Long calls send
+`attempt.py` starts.
+
+**Long solves.** Many clients stop waiting for a tool call after a few minutes. So a `mass`,
+`try_design`, `check` or `submit` that hasn't ended after 100 seconds (`--wait`) answers
+STILL RUNNING, which is not an error, and the agent calls `wait` until the result comes. Only
+one of these runs at a time. Meanwhile `history` and `brief` answer, the same call again waits
+for the one that is running, and any other is refused and uses no attempt. Calls also send
 progress about every 10 seconds, if the client asks for it.
 
 ## Starting it
@@ -30,7 +39,8 @@ progress about every 10 seconds, if the client asks for it.
 The maintainer fixes the problem and the run folder; no tool takes a path.
 
 ```sh
-python design_server.py --problem <problem file> --run <run folder> [--program <package program>]
+python design_server.py --problem <problem file> --run <run folder> [--program <package program>] \
+  [--wait <seconds>]
 ```
 
 It needs Puzzle's `dev` environment (which has the `mcp` package), with CalculiX on
@@ -55,14 +65,13 @@ may pass on only a few environment variables, so set what is needed in its confi
 }
 ```
 
-**Time limit:** many clients stop a tool call after a while. Set the limit well above the
-longest solve, which is a `check`. Progress notifications extend it only in some clients.
+**Time limit:** set `--wait` below the client's own limit for a tool call.
 
-A call that is cancelled during a solve still waits for the solve, so its result is logged.
-The same is true if the client only closes the connection. A client that also kills the
-server's processes stops the solve: the MCP Python library's client does this about two
-seconds after disconnecting. The attempt is then logged as interrupted and counts, and
-`<run folder>/lock` may be left behind. Delete it once no `attempt.py` is running.
+A solve belongs to no call. If its call is cancelled or the client closes the connection, it
+still runs to its end and its result is logged. A client that also kills the server's
+processes stops the solve: the MCP Python library's client does this about two seconds after
+disconnecting. The attempt is then logged as interrupted and counts, and `<run folder>/lock`
+may be left behind. Delete it once no `attempt.py` is running.
 
 What `attempt.py` writes to stderr goes to `<run folder>.server.log`, beside the run folder.
 
