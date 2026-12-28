@@ -67,8 +67,11 @@ Next, in this order:
    attempt on a finer mesh. A [server](design-server.md) goes between the agent and the run
    folder, so that it can't change the log. In [ten more runs](runs/2026-12-27-bracket-two.md),
    with five models and three values to choose, eight found the best design and two came
-   within 0.4%. Still to do: checks that don't outlast the client, a list of the designs
-   below a given mass, a fuller brief, and harder problems.
+   within 0.4%. Since then a client can `wait` for a long check, and `mass` takes many designs
+   at once. In [twelve runs](runs/2026-12-28-bracket-tapered.md) on a tapered bracket with six
+   values, two of three models found the best known design every time. Still to do: separate
+   stresses for the fillet, the hole and the arm's end, faster masses, and harder problems,
+   with non-linear behaviour.
 
 Then, later:
 

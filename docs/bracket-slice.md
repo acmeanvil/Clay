@@ -231,8 +231,9 @@ models, eight found the lightest one.
 **A harder pair.** [`l_bracket_tapered_a.toml`](../experiments/bracket/problems/l_bracket_tapered_a.toml)
 and [`l_bracket_tapered_b.toml`](../experiments/bracket/problems/l_bracket_tapered_b.toml) share
 [a bracket](../examples/l_bracket_tapered.rhai) whose arm tapers and has a lightening hole. It
-has six values to choose, and the two differ only in their deflection limit. No agent has
-been run on them yet.
+has six values to choose, and the two differ only in their deflection limit. In
+[twelve runs](runs/2026-12-28-bracket-tapered.md), Opus and Gemini Neon found the best known
+design every time, and Sonnet came within 0.2% to 2.7%.
 
 ## Earlier: rigid back
 
