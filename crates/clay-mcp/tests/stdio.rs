@@ -549,3 +549,84 @@ fn unknown_arguments_are_refused() {
     let (_, text, _) = s.call("measure", json!({"design": "d1", "resolution": 0.5}));
     assert!(text.starts_with("d1, measured"), "{text}");
 }
+
+#[test]
+fn blocks_analyze_compare_and_export_puzzle_over_stdio() {
+    let dir = std::env::temp_dir().join(format!("clay-mcp-blocks-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut s = Server::start(&dir);
+
+    let script = r#"
+        let h = param("h", 10.0, #{ min: 4.0, max: 20.0, unit: "mm" });
+        let beam = cuboid([0.0, 0.0, 0.0], [100.0, 10.0, h]);
+        let _root = feature("root_mount", cuboid([-0.5, -1.0, -1.0], [0.5, 11.0, h + 1.0]));
+        let _tip  = feature("tip_load",   cuboid([99.5, -1.0, -1.0], [100.5, 11.0, h + 1.0]));
+        beam
+    "#;
+    let (err, b1, _) = s.call("build", json!({"script": script}));
+    assert!(!err, "build d1 failed: {b1}");
+
+    let (err, b2, _) = s.call("build", json!({"base": "d1", "set": {"h": 12.0}}));
+    assert!(!err, "build d2 failed: {b2}");
+
+    let bcs = json!([
+        { "id": "fix_root", "type": "fixed", "targets": ["root_mount"], "values": {} },
+        { "id": "load_tip", "type": "force", "targets": ["tip_load"],   "values": { "z": -500.0 } }
+    ]);
+
+    let (err, a1, _) = s.call(
+        "analyze",
+        json!({
+            "design": "d1",
+            "solid_material": "structural_steel",
+            "boundary_conditions": bcs,
+            "voxel_size_mm": 2.5
+        }),
+    );
+    assert!(!err, "analyze d1 failed: {a1}");
+    assert!(a1.contains("max displacement:"), "{a1}");
+    assert!(a1.contains("peak von Mises stress:"), "{a1}");
+    let study1 = a1
+        .split_whitespace()
+        .find(|w| w.starts_with("study_"))
+        .unwrap()
+        .trim_end_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .to_string();
+
+    let (err, a2, _) = s.call(
+        "analyze",
+        json!({
+            "design": "d2",
+            "solid_material": "structural_steel",
+            "boundary_conditions": bcs,
+            "voxel_size_mm": 2.5
+        }),
+    );
+    assert!(!err, "analyze d2 failed: {a2}");
+    let study2 = a2
+        .split_whitespace()
+        .find(|w| w.starts_with("study_"))
+        .unwrap()
+        .trim_end_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .to_string();
+
+    let (err, cmp, _) = s.call(
+        "compare_studies",
+        json!({"study_a": study1, "study_b": study2}),
+    );
+    assert!(!err, "compare_studies failed: {cmp}");
+    assert!(cmp.contains("max_displacement"), "{cmp}");
+
+    let (err, exp, _) = s.call(
+        "export_puzzle",
+        json!({"study_id": study1, "out_dir": "puzzle_handoff", "design_name": "clay_beam"}),
+    );
+    assert!(!err, "export_puzzle failed: {exp}");
+    assert!(dir.join("puzzle_handoff/design.json").exists());
+    assert!(dir.join("puzzle_handoff/names.json").exists());
+    assert!(dir.join("puzzle_handoff/blocks_estimate.json").exists());
+    assert!(dir.join("puzzle_handoff/blocks_fields.vti").exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

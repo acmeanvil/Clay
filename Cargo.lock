@@ -98,6 +98,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "arbitrary"
+version = "1.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3bc62ac97cc33321f50863d514c3bc38a453947a8f9e781137e47c7401020aed"
+dependencies = [
+ "derive_arbitrary",
+]
+
+[[package]]
 name = "arboard"
 version = "3.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -214,6 +223,130 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2c132eebf10f5cad5289222520a4a058514204aed6d791f1cf4fe8088b82d15f"
 dependencies = [
  "objc2 0.5.3",
+]
+
+[[package]]
+name = "blocks-cht"
+version = "0.1.0"
+dependencies = [
+ "blocks-core",
+ "blocks-fluid",
+ "blocks-geometry",
+ "blocks-gpu",
+ "blocks-grid",
+ "rayon",
+]
+
+[[package]]
+name = "blocks-core"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "blocks-engine"
+version = "0.1.0"
+dependencies = [
+ "blocks-cht",
+ "blocks-core",
+ "blocks-fluid",
+ "blocks-geometry",
+ "blocks-gpu",
+ "blocks-grid",
+ "blocks-puzzle",
+ "blocks-solid",
+ "blocks-thermal",
+ "fidget",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "blocks-fluid"
+version = "0.1.0"
+dependencies = [
+ "blocks-core",
+ "blocks-geometry",
+ "blocks-gpu",
+ "blocks-grid",
+ "bytemuck",
+ "rayon",
+ "wgpu",
+]
+
+[[package]]
+name = "blocks-geometry"
+version = "0.1.0"
+dependencies = [
+ "blocks-core",
+ "fidget",
+ "rayon",
+ "serde",
+ "thiserror 2.0.21",
+ "zip 2.6.1",
+]
+
+[[package]]
+name = "blocks-gpu"
+version = "0.1.0"
+dependencies = [
+ "blocks-core",
+ "blocks-grid",
+ "bytemuck",
+ "pollster",
+ "rayon",
+ "thiserror 2.0.21",
+ "wgpu",
+]
+
+[[package]]
+name = "blocks-grid"
+version = "0.1.0"
+dependencies = [
+ "blocks-core",
+ "blocks-geometry",
+ "bytemuck",
+ "rayon",
+ "serde",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "blocks-puzzle"
+version = "0.1.0"
+dependencies = [
+ "blocks-core",
+ "blocks-geometry",
+ "blocks-grid",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "blocks-solid"
+version = "0.1.0"
+dependencies = [
+ "blocks-core",
+ "blocks-geometry",
+ "blocks-gpu",
+ "blocks-grid",
+ "bytemuck",
+ "rayon",
+ "wgpu",
+]
+
+[[package]]
+name = "blocks-thermal"
+version = "0.1.0"
+dependencies = [
+ "blocks-core",
+ "blocks-gpu",
+ "blocks-grid",
+ "bytemuck",
+ "rayon",
+ "wgpu",
 ]
 
 [[package]]
@@ -376,6 +509,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "clay-blocks"
+version = "0.1.0"
+dependencies = [
+ "blocks-core",
+ "blocks-engine",
+ "blocks-geometry",
+ "blocks-puzzle",
+ "clay-core",
+ "fidget",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "clay-core"
 version = "0.1.0"
 dependencies = [
@@ -386,7 +533,7 @@ dependencies = [
  "rhai",
  "serde",
  "serde_json",
- "zip",
+ "zip 9.8.2",
 ]
 
 [[package]]
@@ -394,6 +541,7 @@ name = "clay-mcp"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "clay-blocks",
  "clay-core",
  "rmcp",
  "serde",
@@ -644,6 +792,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2ac7135c3ef02b2f7833bbeb1be5ba7f966dcde8a87c6b87f65a778d71a02785"
 dependencies = [
  "darling_core",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
+name = "derive_arbitrary"
+version = "1.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1b034bd7d5f032402a2479444dcc6f74e36a03f31854d41680fb240ef682a1ac"
+dependencies = [
+ "proc-macro2",
  "quote",
  "syn 3.0.10",
 ]
@@ -1507,6 +1666,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b2bbed164dd10ed526c2e4fe3e721ca4a71c61730e5aafac6844b417b3227058"
 dependencies = [
  "bitflags 2.13.2",
+]
+
+[[package]]
+name = "gpu-allocator"
+version = "0.27.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c151a2a5ef800297b4e79efa4f4bec035c5f51d5ae587287c9b952bdf734cacd"
+dependencies = [
+ "log",
+ "presser",
+ "thiserror 1.0.69",
+ "windows 0.58.0",
 ]
 
 [[package]]
@@ -2669,6 +2840,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "pollster"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2f3a9f18d041e6d0e102a0a46750538147e5e8992d3b4873aaafee2520b00ce3"
+
+[[package]]
 name = "portable-atomic"
 version = "1.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2682,6 +2859,12 @@ checksum = "d83eb9bc6d8e5cf568e7a1101d60ee05e81ed50ea106026f3d18deeb046d7661"
 dependencies = [
  "zerovec",
 ]
+
+[[package]]
+name = "presser"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e8cf8e6a8aa66ce33f63993ffc4ea4271eb5b0530a9002db8455ea6050c77bfa"
 
 [[package]]
 name = "proc-macro-crate"
@@ -2787,6 +2970,12 @@ name = "rand_core"
 version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "63b8176103e19a2643978565ca18b50549f6101881c443590420e4dc998a3c69"
+
+[[package]]
+name = "range-alloc"
+version = "0.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ca45419789ae5a7899559e9512e58ca889e41f04f1f2445e9f4b290ceccd1d08"
 
 [[package]]
 name = "raw-window-handle"
@@ -4048,6 +4237,7 @@ dependencies = [
  "document-features",
  "js-sys",
  "log",
+ "naga",
  "parking_lot",
  "profiling",
  "raw-window-handle",
@@ -4095,13 +4285,16 @@ dependencies = [
  "android_system_properties",
  "arrayvec",
  "ash",
+ "bit-set",
  "bitflags 2.13.2",
+ "block",
  "bytemuck",
  "cfg_aliases",
  "core-graphics-types",
  "glow",
  "glutin_wgl_sys",
  "gpu-alloc",
+ "gpu-allocator",
  "gpu-descriptor",
  "js-sys",
  "khronos-egl",
@@ -4116,6 +4309,7 @@ dependencies = [
  "ordered-float 4.6.0",
  "parking_lot",
  "profiling",
+ "range-alloc",
  "raw-window-handle",
  "renderdoc-sys",
  "rustc-hash 1.1.0",
@@ -4125,6 +4319,7 @@ dependencies = [
  "web-sys",
  "wgpu-types",
  "windows 0.58.0",
+ "windows-core 0.58.0",
 ]
 
 [[package]]
@@ -4705,6 +4900,21 @@ dependencies = [
 
 [[package]]
 name = "zip"
+version = "2.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1dcb24d0152526ae49b9b96c1dcf71850ca1e0b882e4e28ed898a93c41334744"
+dependencies = [
+ "arbitrary",
+ "crc32fast",
+ "crossbeam-utils",
+ "flate2",
+ "indexmap",
+ "memchr",
+ "zopfli",
+]
+
+[[package]]
+name = "zip"
 version = "9.8.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2d8dbe089cf6b0448b78f5fc50139ab5aaa40d08ac07cdc1baf2c13add35fcce"
@@ -4732,6 +4942,18 @@ name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
+
+[[package]]
+name = "zopfli"
+version = "0.8.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aaf7fc5d30c28483d93805c4a5e12b05bbb52407fa67c5f8bd552374cd01fb11"
+dependencies = [
+ "bumpalo",
+ "crc32fast",
+ "log",
+ "simd-adler32",
+]
 
 [[package]]
 name = "zune-core"

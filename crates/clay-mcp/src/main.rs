@@ -15,6 +15,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
+use clay_blocks::{AnalyzeSpec, BcSpec, ClayBlocksSession, format_summary_for_agent};
 use clay_core::{Design, Format, Overrides, Section, View};
 use designs::Built;
 use rmcp::handler::server::router::tool::ToolRouter;
@@ -83,6 +84,8 @@ const WAIT_FOR_BUILD: std::time::Duration = std::time::Duration::from_secs(120);
 #[derive(Clone)]
 struct Clay {
     store: Arc<Mutex<Store>>,
+    /// Embedded in-process Blocks engine session (lazily initialized on first `analyze`).
+    blocks: Arc<Mutex<Option<ClayBlocksSession>>>,
     /// Woken whenever a build starts or finishes.
     built: Arc<tokio::sync::Notify>,
     cwd: PathBuf,
@@ -168,6 +171,78 @@ struct ExportRequest {
     path: String,
     /// Mesh cell size in mm (default: about 1/500 of the part's largest size).
     resolution: Option<f32>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct AnalyzeBcArg {
+    /// Optional identifier for this BC (e.g. "fix_root").
+    id: Option<String>,
+    /// Puzzle/Sprint feature type: "fixed", "force", "pressure", "traction", "gravity",
+    /// "temperature", "convection", "heat_flux", "heat_generation", "velocity_inlet",
+    /// "pressure_outlet", or "symmetry".
+    #[serde(rename = "type")]
+    kind: String,
+    /// Target Clay `feature(...)` names or box face selectors ("x_min", "x_max", "y_min", "y_max", "z_min", "z_max").
+    #[serde(default)]
+    targets: Vec<String>,
+    /// SI parameter values (e.g. {"z": -500.0} for force [N], {"T": 373.15} for temperature [K],
+    /// {"h": 25.0, "T_inf": 293.15} for convection).
+    #[serde(default)]
+    values: std::collections::BTreeMap<String, f64>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct AnalyzeRequest {
+    /// The design's id from `build` (for example "d1").
+    design: String,
+    /// Optional study name.
+    name: Option<String>,
+    /// Physics: "solid_mechanics" (default), "heat_transfer", "fluid_flow", or "conjugate_heat_transfer".
+    physics: Option<String>,
+    /// Solid material preset ("structural_steel", "aluminum_6061_t6", "titanium_ti6al4v", "copper")
+    /// or full SI Material JSON object.
+    solid_material: Option<serde_json::Value>,
+    /// Fluid material preset ("air_20c", "water_20c") or full SI Material JSON object.
+    fluid_material: Option<serde_json::Value>,
+    /// Boundary conditions & loads attached to Clay `feature(...)` names or face selectors.
+    #[serde(default)]
+    boundary_conditions: Vec<AnalyzeBcArg>,
+    /// Fine voxel spacing in mm (default: auto-selected for ~250k active voxels).
+    voxel_size_mm: Option<f32>,
+    /// Optional fluid/CHT domain bounding box `[[min_x, min_y, min_z], [max_x, max_y, max_z]]` in mm.
+    fluid_domain_mm: Option<[[f32; 3]; 2]>,
+    /// Number of lowest natural frequencies to preview (default 0).
+    modal_modes: Option<usize>,
+    /// V2: Enable Shifted Boundary Method curved Dirichlet shift.
+    enable_sbm: Option<bool>,
+    /// V2: Enable Cell Aggregation (AgFEM) exact cut-cell elasticity.
+    enable_agfem: Option<bool>,
+    /// V2: Run 2-level h -> h/2 local patch refinement on top-N stress hotspots.
+    refine_hotspots: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct CompareStudiesRequest {
+    /// Earlier study id returned by `analyze` (e.g. "study_1").
+    study_a: String,
+    /// Later study id returned by `analyze` (e.g. "study_2").
+    study_b: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ExportPuzzleRequest {
+    /// Study id returned by `analyze` (e.g. "study_1").
+    study_id: String,
+    /// Output directory for the Puzzle ADR 0101 Design Package (relative to server cwd).
+    out_dir: String,
+    /// Optional design name written into `design.json`.
+    design_name: Option<String>,
+    /// Write `blocks_fields.vti` volumetric fields alongside the package (default true).
+    write_vti: Option<bool>,
 }
 
 fn ok(content: Vec<ContentBlock>) -> Result<CallToolResult, ErrorData> {
@@ -294,6 +369,7 @@ impl Clay {
     fn new(cwd: PathBuf) -> Self {
         Clay {
             store: Arc::default(),
+            blocks: Arc::new(Mutex::new(None)),
             built: Arc::default(),
             cwd,
             tool_router: Self::tool_router(),
@@ -745,6 +821,161 @@ impl Clay {
                 ok(vec![ContentBlock::text(t)])
             }
             Ok(Err(e)) | Err(e) => fail(format!("Export failed: {e}")),
+        }
+    }
+
+    #[tool(
+        description = "Run fast inline engineering analysis (Blocks C3D8I structural, thermal GMG, \
+            D3Q19 LBM fluid, or coupled CHT) directly on a built Clay design's Fidget SDF with zero \
+            meshing. Returns displacement (mm), peak von Mises stress (MPa), safety factor, \
+            temperatures, hotspots, study_id (for compare_studies / export_puzzle), and an honest \
+            ±20% ConfidenceReport.",
+        annotations(read_only_hint = true)
+    )]
+    async fn analyze(
+        &self,
+        Parameters(req): Parameters<AnalyzeRequest>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let design_id = req.design.trim().to_string();
+        let d = match self.design(&design_id).await {
+            Ok(d) => d,
+            Err(e) => return fail(e),
+        };
+        let physics = match req
+            .physics
+            .as_deref()
+            .unwrap_or("solid_mechanics")
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "solid_mechanics" | "structural" => serde_json::from_str("\"solid_mechanics\"").unwrap(),
+            "heat_transfer" | "thermal" => serde_json::from_str("\"heat_transfer\"").unwrap(),
+            "fluid_flow" | "fluid" | "cfd" => serde_json::from_str("\"fluid_flow\"").unwrap(),
+            "conjugate_heat_transfer" | "cht" => {
+                serde_json::from_str("\"conjugate_heat_transfer\"").unwrap()
+            }
+            other => {
+                return fail(format!(
+                    "unknown physics \"{other}\": use solid_mechanics, heat_transfer, fluid_flow, \
+                     or conjugate_heat_transfer"
+                ));
+            }
+        };
+
+        let spec = AnalyzeSpec {
+            name: req.name.unwrap_or_else(|| format!("{design_id}_study")),
+            physics,
+            solid_material: req.solid_material,
+            fluid_material: req.fluid_material,
+            boundary_conditions: req
+                .boundary_conditions
+                .into_iter()
+                .map(|b| BcSpec {
+                    id: b.id.unwrap_or_else(|| "bc".into()),
+                    kind: b.kind,
+                    targets: b.targets,
+                    values: b.values,
+                })
+                .collect(),
+            voxel_size_mm: req.voxel_size_mm,
+            fluid_domain_mm: req.fluid_domain_mm,
+            modal_modes: req.modal_modes.unwrap_or(0),
+            enable_sbm: req.enable_sbm.unwrap_or(false),
+            enable_agfem: req.enable_agfem.unwrap_or(false),
+            refine_hotspots: req.refine_hotspots.unwrap_or(0),
+        };
+
+        let blocks = Arc::clone(&self.blocks);
+        let did = design_id.clone();
+        let res = blocking(move || {
+            let mut guard = blocks.lock().unwrap();
+            let sess = guard.get_or_insert_with(|| ClayBlocksSession::new(1024 * 1024 * 1024));
+            sess.analyze(&did, &d.design, spec)
+        })
+        .await;
+
+        match res {
+            Ok(Ok(summary)) => ok(vec![ContentBlock::text(format_summary_for_agent(
+                &design_id, &summary,
+            ))]),
+            Ok(Err(e)) | Err(e) => fail(format!("Analyze failed: {e}")),
+        }
+    }
+
+    #[tool(
+        description = "Compare two analyzed Clay studies (mass, displacement, peak stress, safety \
+            factor, temperature, heat flow, or pressure drop deltas).",
+        annotations(read_only_hint = true)
+    )]
+    async fn compare_studies(
+        &self,
+        Parameters(req): Parameters<CompareStudiesRequest>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let blocks = Arc::clone(&self.blocks);
+        let res = blocking(move || {
+            let guard = blocks.lock().unwrap();
+            let sess = guard
+                .as_ref()
+                .ok_or_else(|| "no studies have been analyzed yet".to_string())?;
+            sess.compare(req.study_a.trim(), req.study_b.trim())
+        })
+        .await;
+
+        match res {
+            Ok(Ok(cmp)) => {
+                let mut text = format!("Comparison {} -> {} ({:?}):\n", cmp.study_a, cmp.study_b, cmp.physics);
+                for d in &cmp.deltas {
+                    text.push_str(&format!(
+                        "- {}: {:.4e} -> {:.4e} {} ({:+.1}%)\n",
+                        d.metric, d.value_a, d.value_b, d.unit, d.delta_pct
+                    ));
+                }
+                ok(vec![ContentBlock::text(text)])
+            }
+            Ok(Err(e)) | Err(e) => fail(format!("Compare failed: {e}")),
+        }
+    }
+
+    #[tool(
+        description = "Export an analyzed Clay design study as a complete Puzzle ADR 0101 Design \
+            Package (design.json, names.json, blocks_estimate.json with Gmsh BallControl hotspot \
+            refinement hints, optional blocks_fields.vti, and geometry) ready for Puzzle full-fidelity FEM."
+    )]
+    async fn export_puzzle(
+        &self,
+        Parameters(req): Parameters<ExportPuzzleRequest>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let out_dir = self.cwd.join(req.out_dir.trim());
+        let write_vti = req.write_vti.unwrap_or(true);
+        let blocks = Arc::clone(&self.blocks);
+        let res = blocking(move || {
+            let guard = blocks.lock().unwrap();
+            let sess = guard
+                .as_ref()
+                .ok_or_else(|| "no studies have been analyzed yet".to_string())?;
+            sess.export_puzzle(
+                req.study_id.trim(),
+                &out_dir,
+                req.design_name.as_deref(),
+                write_vti,
+            )
+        })
+        .await;
+
+        match res {
+            Ok(Ok(exp)) => ok(vec![ContentBlock::text(format!(
+                "Exported Puzzle ADR 0101 Design Package to {} ({} face signatures, {} Gmsh \
+                 hotspot controls{}).",
+                exp.package_dir.display(),
+                exp.face_signatures_count,
+                exp.mesh_controls_count,
+                if exp.vti_file.is_some() {
+                    ", blocks_fields.vti written"
+                } else {
+                    ""
+                }
+            ))]),
+            Ok(Err(e)) | Err(e) => fail(format!("Export Puzzle failed: {e}")),
         }
     }
 }
