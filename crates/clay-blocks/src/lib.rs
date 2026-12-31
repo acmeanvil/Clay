@@ -10,11 +10,20 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub use blocks_core::SolveProgress as BlocksSolveProgress;
 use blocks_core::{
-    Aabb, Capabilities, Feature, FeatureRegion, FeatureTarget, FeatureType, Material, MaterialKind,
-    Physics, SolverSettings, StudySpec, capabilities, hotspot_quantity_unit, material_library,
+    Aabb, Capabilities, ConfidenceReport, Feature, FeatureRegion, FeatureTarget, FeatureType,
+    Material, MaterialKind, Physics, ResultFieldKind, SolveProgress, SolverSettings, StudySpec,
+    capabilities, hotspot_quantity_unit, material_library,
 };
-use blocks_engine::{CompareReport, FieldBuffer, Session, SolveOptions, SolveSummary};
+use blocks_engine::{
+    CompareReport, FieldBuffer, ProbeQuery, ProbeResponse, ResultFieldInfo, Session, SolveOptions,
+    SolveSummary,
+};
+pub use blocks_engine::{
+    FieldValue, ModeInfo, ProbeFieldValue, ProbePointResult,
+    ResultFieldInfo as BlocksResultFieldInfo,
+};
 use blocks_geometry::{FeatureSdf, FidgetSource};
 pub use blocks_puzzle::{BundleGeometryKind, PartKind, StudyBundle};
 use clay_core::Design;
@@ -139,8 +148,8 @@ fn default_physics() -> Physics {
     Physics::SolidMechanics
 }
 
-/// Complete result of an in-process Blocks analysis, including the actual materials and
-/// unit-interpreted boundary conditions used by the solver.
+/// Complete result of an in-process Blocks analysis, including the actual materials,
+/// unit-interpreted boundary conditions, and available result fields produced by the solver.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AnalyzeOutput {
     pub summary: SolveSummary,
@@ -149,12 +158,18 @@ pub struct AnalyzeOutput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fluid_material: Option<Material>,
     pub interpreted_bcs: Vec<InterpretedBc>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub result_fields: Vec<ResultFieldInfo>,
 }
 
 /// Metadata referencing a companion volumetric field file written alongside the results JSON.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FieldDataRef {
     pub field_name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub label: String,
+    #[serde(default = "default_field_kind")]
+    pub kind: String,
     pub unit: String,
     /// Relative filename in the same directory as the results JSON (little-endian `f32` grid).
     pub file: String,
@@ -166,9 +181,13 @@ pub struct FieldDataRef {
     pub max_value: f32,
 }
 
+fn default_field_kind() -> String {
+    "scalar".into()
+}
+
 /// Sidecar results file written next to a `.rhai` design script (`<stem>.blocks-results.json`)
-/// after each `analyze` call so `clay-view` can display results, confidence, hotspots, BCs, and
-/// out-of-date status.
+/// after each `analyze` call so `clay-view` can display results, confidence, hotspots, BCs,
+/// all available result fields, and out-of-date status.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AnalysisResultsFile {
     pub schema_version: u32,
@@ -182,8 +201,27 @@ pub struct AnalysisResultsFile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fluid_material: Option<Material>,
     pub boundary_conditions: Vec<InterpretedBc>,
+    /// Primary volumetric field (kept for compatibility; equals `fields[0]` when present).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub field_data: Option<FieldDataRef>,
+    /// All volumetric result fields available for this solved study, in capability order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<FieldDataRef>,
+}
+
+/// Live progress sidecar written next to a `.rhai` design script (`<stem>.blocks-progress.json`)
+/// while `clay-mcp`'s `analyze` is running, so `clay-view` can show real solver progress and
+/// offer cancellation.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AnalysisProgressFile {
+    pub schema_version: u32,
+    pub design_id: String,
+    pub physics: String,
+    pub study_name: String,
+    pub pid: u32,
+    pub started_unix_ms: u64,
+    pub updated_unix_ms: u64,
+    pub progress: Option<SolveProgress>,
 }
 
 /// Stable FNV-1a 64-bit hex hash of a design script's contents, used to detect out-of-date
@@ -215,7 +253,142 @@ pub fn field_sidecar_path(script_path: &Path) -> PathBuf {
     script_path.with_file_name(format!("{stem}.blocks-field.f32"))
 }
 
-/// Write an `AnalysisResultsFile` (and optional companion field binary) atomically next to
+/// Companion raw f32 field path for a specific named field (`<stem>.blocks-field.<name>.f32`).
+pub fn named_field_sidecar_path(script_path: &Path, field_name: &str) -> PathBuf {
+    let stem = script_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("design");
+    let safe_name: String = field_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    script_path.with_file_name(format!("{stem}.blocks-field.{safe_name}.f32"))
+}
+
+/// Live progress sidecar path (`<stem>.blocks-progress.json`) next to a `.rhai` script path.
+pub fn progress_sidecar_path(script_path: &Path) -> PathBuf {
+    let stem = script_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("design");
+    script_path.with_file_name(format!("{stem}.blocks-progress.json"))
+}
+
+/// Cancel sentinel path (`<stem>.blocks-cancel`) written by `clay-view` to cancel a running
+/// `clay-mcp` analysis on this script.
+pub fn cancel_sidecar_path(script_path: &Path) -> PathBuf {
+    let stem = script_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("design");
+    script_path.with_file_name(format!("{stem}.blocks-cancel"))
+}
+
+/// Atomically write the live progress sidecar next to `script_path`.
+pub fn write_progress_sidecar(
+    script_path: &Path,
+    payload: &AnalysisProgressFile,
+) -> Result<PathBuf, String> {
+    let path = progress_sidecar_path(script_path);
+    let json = serde_json::to_vec(payload)
+        .map_err(|e| format!("failed to serialize progress sidecar: {e}"))?;
+    atomic_write(&path, &json)?;
+    Ok(path)
+}
+
+/// Remove any live progress and cancel sidecar files next to `script_path`.
+pub fn remove_progress_and_cancel_sidecars(script_path: &Path) {
+    let _ = std::fs::remove_file(progress_sidecar_path(script_path));
+    let _ = std::fs::remove_file(cancel_sidecar_path(script_path));
+}
+
+fn write_field_buffer_to_file(
+    field_path: &Path,
+    buf: &FieldBuffer,
+    info: Option<&ResultFieldInfo>,
+) -> Result<FieldDataRef, String> {
+    let mut raw = Vec::with_capacity(buf.data.len() * 4);
+    let mut scan_min = f32::INFINITY;
+    let mut scan_max = f32::NEG_INFINITY;
+    let comps = buf.components.max(1);
+    if comps == 1 {
+        for &v in &buf.data {
+            if v.is_finite() {
+                scan_min = scan_min.min(v);
+                scan_max = scan_max.max(v);
+            }
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+    } else {
+        for chunk in buf.data.chunks_exact(comps) {
+            let mut sum2 = 0.0f64;
+            let mut all_finite = true;
+            for &v in chunk {
+                if !v.is_finite() {
+                    all_finite = false;
+                }
+                sum2 += (v as f64) * (v as f64);
+                raw.extend_from_slice(&v.to_le_bytes());
+            }
+            if all_finite {
+                let mag = sum2.sqrt() as f32;
+                scan_min = scan_min.min(mag);
+                scan_max = scan_max.max(mag);
+            }
+        }
+    }
+    if !scan_min.is_finite() {
+        scan_min = 0.0;
+        scan_max = 0.0;
+    }
+    let min_value = info
+        .and_then(|i| i.min)
+        .map(|v| v as f32)
+        .filter(|v| v.is_finite())
+        .unwrap_or(scan_min);
+    let max_value = info
+        .and_then(|i| i.max)
+        .map(|v| v as f32)
+        .filter(|v| v.is_finite())
+        .unwrap_or(scan_max);
+
+    atomic_write(field_path, &raw)?;
+    let file = field_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("blocks-field.f32")
+        .to_string();
+    let kind = match info.map(|i| i.kind) {
+        Some(ResultFieldKind::Vector) => "vector",
+        Some(ResultFieldKind::Scalar) => "scalar",
+        None if comps > 1 => "vector",
+        None => "scalar",
+    }
+    .to_string();
+    let label = info.map(|i| i.label.clone()).unwrap_or_default();
+    Ok(FieldDataRef {
+        field_name: buf.field_name.clone(),
+        label,
+        kind,
+        unit: buf.unit.clone(),
+        file,
+        origin_m: buf.origin_m,
+        voxel_size_m: buf.voxel_size_m,
+        dims: buf.dims,
+        components: comps,
+        min_value,
+        max_value,
+    })
+}
+
+/// Write an `AnalysisResultsFile` (and optional primary companion field binary) atomically next to
 /// `script_path`. Returns the path to the written results JSON.
 pub fn write_results_sidecar(
     script_path: &Path,
@@ -224,43 +397,41 @@ pub fn write_results_sidecar(
     output: &AnalyzeOutput,
     field: Option<&FieldBuffer>,
 ) -> Result<PathBuf, String> {
-    let results_path = results_sidecar_path(script_path);
-    let field_data = if let Some(buf) = field {
-        let field_path = field_sidecar_path(script_path);
-        let mut raw = Vec::with_capacity(buf.data.len() * 4);
-        let mut min_v = f32::INFINITY;
-        let mut max_v = f32::NEG_INFINITY;
-        for &v in &buf.data {
-            if v.is_finite() {
-                min_v = min_v.min(v);
-                max_v = max_v.max(v);
-            }
-            raw.extend_from_slice(&v.to_le_bytes());
-        }
-        if !min_v.is_finite() {
-            min_v = 0.0;
-            max_v = 0.0;
-        }
-        atomic_write(&field_path, &raw)?;
-        let file = field_path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("blocks-field.f32")
-            .to_string();
-        Some(FieldDataRef {
-            field_name: buf.field_name.clone(),
-            unit: buf.unit.clone(),
-            file,
-            origin_m: buf.origin_m,
-            voxel_size_m: buf.voxel_size_m,
-            dims: buf.dims,
-            components: buf.components,
-            min_value: min_v,
-            max_value: max_v,
+    let single: Vec<(Option<ResultFieldInfo>, &FieldBuffer)> = field
+        .map(|buf| {
+            let info = output
+                .result_fields
+                .iter()
+                .find(|f| f.name == buf.field_name)
+                .cloned();
+            vec![(info, buf)]
         })
-    } else {
-        None
-    };
+        .unwrap_or_default();
+    write_results_sidecar_with_fields(script_path, design_id, script_text, output, &single)
+}
+
+/// Write an `AnalysisResultsFile` and every extracted volumetric field atomically next to
+/// `script_path`. Each field is stored as `<stem>.blocks-field.<field_name>.f32` (or
+/// `<stem>.blocks-field.f32` when a single unnamed buffer is supplied via `write_results_sidecar`).
+pub fn write_results_sidecar_with_fields(
+    script_path: &Path,
+    design_id: &str,
+    script_text: &str,
+    output: &AnalyzeOutput,
+    extracted_fields: &[(Option<ResultFieldInfo>, &FieldBuffer)],
+) -> Result<PathBuf, String> {
+    let results_path = results_sidecar_path(script_path);
+    let mut fields = Vec::with_capacity(extracted_fields.len());
+    for (idx, (info, buf)) in extracted_fields.iter().enumerate() {
+        let field_path = if extracted_fields.len() == 1 && idx == 0 && info.is_none() {
+            field_sidecar_path(script_path)
+        } else {
+            named_field_sidecar_path(script_path, &buf.field_name)
+        };
+        let fref = write_field_buffer_to_file(&field_path, buf, info.as_ref())?;
+        fields.push(fref);
+    }
+    let field_data = fields.first().cloned();
 
     let written_unix_s = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -283,6 +454,7 @@ pub fn write_results_sidecar(
         fluid_material: output.fluid_material.clone(),
         boundary_conditions: output.interpreted_bcs.clone(),
         field_data,
+        fields,
     };
     let json = serde_json::to_vec_pretty(&payload)
         .map_err(|e| format!("failed to serialize results sidecar: {e}"))?;
@@ -676,6 +848,19 @@ pub fn format_capabilities_for_agent() -> String {
                 fc.notes
             ));
         }
+        if !pc.result_fields.is_empty() {
+            out.push_str("  result fields:\n");
+            for rf in &pc.result_fields {
+                let kind = match rf.kind {
+                    ResultFieldKind::Scalar => "scalar",
+                    ResultFieldKind::Vector => "vector",
+                };
+                out.push_str(&format!(
+                    "  - {} [unit: {}, {}, {}] — {}\n",
+                    rf.name, rf.unit, kind, rf.label, rf.available
+                ));
+            }
+        }
     }
 
     out.push_str("\nMaterials (pass id, display name, or a full SI Material JSON object):\n");
@@ -966,6 +1151,19 @@ impl ClayBlocksSession {
         spec: AnalyzeSpec,
         cancel: Option<&AtomicBool>,
     ) -> Result<AnalyzeOutput, String> {
+        self.analyze_with_progress(design_id, design, spec, cancel, None)
+    }
+
+    /// Analyze a built Clay `Design` with optional cooperative cancellation and a live
+    /// per-iteration `SolveProgress` callback invoked on the solving thread.
+    pub fn analyze_with_progress(
+        &mut self,
+        design_id: &str,
+        design: &Design,
+        spec: AnalyzeSpec,
+        cancel: Option<&AtomicBool>,
+        progress: Option<&dyn Fn(&SolveProgress)>,
+    ) -> Result<AnalyzeOutput, String> {
         // Validate numeric inputs before registering geometry or solving.
         if let Some(h) = spec.voxel_size_mm
             && (!h.is_finite() || h <= 0.0)
@@ -1117,7 +1315,7 @@ impl ClayBlocksSession {
 
         let summary = self
             .session
-            .solve(
+            .solve_with_progress(
                 &study.study_id,
                 SolveOptions {
                     voxel_size_m: spec.voxel_size_mm.map(|mm| mm * 1e-3),
@@ -1129,26 +1327,76 @@ impl ClayBlocksSession {
                     refine_hotspots: spec.refine_hotspots,
                 },
                 cancel,
+                progress,
             )
             .map_err(|e| e.to_string())?;
+
+        let result_fields = self
+            .session
+            .result_fields(&summary.study_id)
+            .unwrap_or_default();
 
         Ok(AnalyzeOutput {
             summary,
             solid_material,
             fluid_material,
             interpreted_bcs,
+            result_fields,
         })
     }
 
+    /// List all result fields that exist for a solved study, in capability order.
+    pub fn result_fields(&self, study_id: &str) -> Result<Vec<ResultFieldInfo>, String> {
+        self.session
+            .result_fields(study_id)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Extract a named volumetric `f32` field for a solved study.
+    pub fn extract_field(&self, study_id: &str, field_name: &str) -> Result<FieldBuffer, String> {
+        self.session
+            .extract_field_f32(study_id, field_name)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Extract every available volumetric `f32` field for a solved study (in capability order).
+    pub fn extract_all_fields(
+        &self,
+        study_id: &str,
+    ) -> Result<Vec<(ResultFieldInfo, FieldBuffer)>, String> {
+        let infos = self.result_fields(study_id)?;
+        let mut out = Vec::with_capacity(infos.len());
+        for info in infos {
+            let buf = self.extract_field(study_id, &info.name)?;
+            out.push((info, buf));
+        }
+        Ok(out)
+    }
+
     /// Extract the primary volumetric `f32` field for a solved study (best-effort; returns `None`
-    /// if the field is unavailable).
+    /// if the field is unavailable). Uses Blocks' `"default"` field resolution so modal-only
+    /// studies return `mode_shape_1` instead of failing on absent `von_mises_pa`.
     pub fn extract_primary_field(&self, study_id: &str, physics: Physics) -> Option<FieldBuffer> {
-        let field_name = match physics {
+        if let Ok(infos) = self.session.result_fields(study_id)
+            && let Some(first) = infos.first()
+            && let Ok(buf) = self.session.extract_field_f32(study_id, &first.name)
+        {
+            return Some(buf);
+        }
+        let fallback = match physics {
             Physics::SolidMechanics => "von_mises_pa",
             Physics::HeatTransfer | Physics::ConjugateHeatTransfer => "temperature_k",
             Physics::FluidFlow => "velocity_mag_m_s",
         };
-        self.session.extract_field_f32(study_id, field_name).ok()
+        self.session.extract_field_f32(study_id, fallback).ok()
+    }
+
+    /// Probe a solved study at world-space points [m] and/or named regions; returns every
+    /// available field at each point with units.
+    pub fn probe(&self, study_id: &str, query: ProbeQuery) -> Result<ProbeResponse, String> {
+        self.session
+            .probe(study_id, query)
+            .map_err(|e| e.to_string())
     }
 
     /// Compare two solved studies (`study_a` vs `study_b`).
@@ -1316,7 +1564,33 @@ pub fn format_summary_for_agent(design_id: &str, out: &AnalyzeOutput) -> String 
         }
         text.push('\n');
     }
-    if !e.modal_frequencies_hz.is_empty() {
+    if !s.modes.is_empty() {
+        let conv_tag = match s.modal_converged {
+            Some(true) => " (all converged)",
+            Some(false) => " (NOT all converged)",
+            None => "",
+        };
+        text.push_str(&format!("natural frequencies{conv_tag}:\n"));
+        for m in &s.modes {
+            let status = if m.converged {
+                "converged"
+            } else {
+                "not converged"
+            };
+            let res = match m.residual {
+                Some(r) => format!(", residual = {r:.2e}"),
+                None => ", residual = not measured".into(),
+            };
+            let chg = match m.mesh_change_pct {
+                Some(p) => format!(", 2h change = {p:.1}%"),
+                None => String::new(),
+            };
+            text.push_str(&format!(
+                "- mode {}: {:.2} Hz ({status}{res}{chg})\n",
+                m.index, m.frequency_hz
+            ));
+        }
+    } else if !e.modal_frequencies_hz.is_empty() {
         let freqs: Vec<String> = e
             .modal_frequencies_hz
             .iter()
@@ -1337,11 +1611,73 @@ pub fn format_summary_for_agent(design_id: &str, out: &AnalyzeOutput) -> String 
     if let Some(q) = e.total_heat_flow_w {
         text.push_str(&format!("heat flow: {q:.2} W\n"));
     }
+    if let Some(hf_max) = out
+        .result_fields
+        .iter()
+        .find(|f| f.name == "heat_flux_magnitude")
+        .and_then(|f| f.max)
+    {
+        text.push_str(&format!("peak heat flux magnitude: {:.2} W/m²\n", hf_max));
+    }
     if let Some(dp) = e.pressure_drop_pa {
         text.push_str(&format!("pressure drop: {dp:.2} Pa\n"));
     }
     if let Some(fd) = e.drag_force_n {
-        text.push_str(&format!("drag force: {fd:.4} N\n"));
+        text.push_str(&format!("drag force: {fd:.4} N"));
+        if let Some(cd) = e.drag_coefficient {
+            text.push_str(&format!(" (Cd = {cd:.3})"));
+        }
+        text.push('\n');
+    } else if let Some(cd) = e.drag_coefficient {
+        text.push_str(&format!("drag coefficient: {cd:.3}\n"));
+    }
+    if let Some(vmax) = e.max_velocity_m_s {
+        text.push_str(&format!("max velocity: {vmax:.3} m/s"));
+        if let Some(mach) = e.max_mach {
+            text.push_str(&format!(" (Mach {mach:.3})"));
+        }
+        text.push('\n');
+    } else if let Some(mach) = e.max_mach {
+        text.push_str(&format!("max Mach: {mach:.3}\n"));
+    }
+    if s.fluid_physical_reynolds.is_some()
+        || s.fluid_effective_reynolds.is_some()
+        || s.fluid_viscosity_ratio.is_some()
+    {
+        let mut parts = Vec::new();
+        if let Some(re) = s.fluid_physical_reynolds {
+            parts.push(format!("physical Re = {re:.1}"));
+        }
+        if let Some(re_eff) = s.fluid_effective_reynolds {
+            parts.push(format!("simulated Re = {re_eff:.1}"));
+        }
+        if let Some(vr) = s.fluid_viscosity_ratio {
+            parts.push(format!("viscosity ratio = {vr:.2}"));
+        }
+        text.push_str(&format!("flow regime: {}\n", parts.join(", ")));
+    }
+
+    if !out.result_fields.is_empty() {
+        text.push_str("result fields:\n");
+        for rf in &out.result_fields {
+            let kind = match rf.kind {
+                ResultFieldKind::Scalar => "scalar",
+                ResultFieldKind::Vector => "vector",
+            };
+            let range = match (rf.min, rf.max) {
+                (Some(lo), Some(hi)) => format!(
+                    ", range = {} .. {} {}",
+                    format_number(lo),
+                    format_number(hi),
+                    rf.unit
+                ),
+                _ => String::new(),
+            };
+            text.push_str(&format!(
+                "- {} ({}, {}, unit: {}{range})\n",
+                rf.name, rf.label, kind, rf.unit
+            ));
+        }
     }
 
     if !s.hotspots.is_empty() {
@@ -1358,6 +1694,12 @@ pub fn format_summary_for_agent(design_id: &str, out: &AnalyzeOutput) -> String 
                 format!("{:.2} K", hs.value_si)
             } else if hs.quantity == "velocity_mag_m_s" {
                 format!("{:.3} m/s", hs.value_si)
+            } else if hs.quantity == "heat_flux_magnitude" {
+                format!("{:.2} W/m²", hs.value_si)
+            } else if hs.quantity == "displacement_magnitude" {
+                format!("{:.4} mm", hs.value_si * 1e3)
+            } else if hs.quantity == "pressure_pa" {
+                format!("{:.2} Pa", hs.value_si)
             } else {
                 let unit = hotspot_quantity_unit(&hs.quantity).unwrap_or("SI");
                 format!("{:.3e} {unit}", hs.value_si)
@@ -1372,7 +1714,16 @@ pub fn format_summary_for_agent(design_id: &str, out: &AnalyzeOutput) -> String 
         }
     }
 
-    let c = &s.confidence;
+    append_confidence_report(&mut text, "confidence report", &s.confidence);
+    if let Some(mc) = &s.modal_confidence
+        && mc != &s.confidence
+    {
+        append_confidence_report(&mut text, "modal confidence report", mc);
+    }
+    text
+}
+
+fn append_confidence_report(text: &mut String, heading: &str, c: &ConfidenceReport) {
     let fmt_pct = |p: Option<f32>| match p {
         Some(v) => format!("{v:.1}%"),
         None => "not estimated".into(),
@@ -1392,7 +1743,7 @@ pub fn format_summary_for_agent(design_id: &str, out: &AnalyzeOutput) -> String 
         c.omitted_physics.join(", ")
     };
 
-    text.push_str("confidence report:\n");
+    text.push_str(&format!("{heading}:\n"));
     text.push_str(&format!("  grade: {:?}\n", c.overall_grade));
     text.push_str(&format!(
         "  uncertainty ({}): primary field = {}, peak gradient = {}\n",
@@ -1428,7 +1779,6 @@ pub fn format_summary_for_agent(design_id: &str, out: &AnalyzeOutput) -> String 
             ));
         }
     }
-    text
 }
 
 #[cfg(test)]
@@ -1973,6 +2323,8 @@ mod tests {
             fluid_physical_reynolds: None,
             fluid_effective_reynolds: None,
             modal_converged: None,
+            modes: vec![],
+            modal_confidence: None,
             interpreted_features: vec![
                 InterpretedFeature {
                     id: "fix_root".into(),
@@ -2056,6 +2408,7 @@ mod tests {
                     values: vec!["z = -500 N".into()],
                 },
             ],
+            result_fields: vec![],
         };
 
         let text = format_summary_for_agent("d1", &out);
@@ -2125,6 +2478,362 @@ mod tests {
             err.to_ascii_lowercase().contains("cancel"),
             "expected cancellation error, got: {err}"
         );
+    }
+
+    #[test]
+    fn phase3_progress_hook_all_fields_probe_no_yield_safety_factor_and_modal_only() {
+        let d1 = Design::build(BEAM_SCRIPT).unwrap();
+        let mut sess = ClayBlocksSession::new(512 * 1024 * 1024);
+
+        // 1. Progress callback receives real solver phases and never invents fraction for PCG.
+        let seen = std::cell::RefCell::new(Vec::<SolveProgress>::new());
+        let cb = |p: &SolveProgress| seen.borrow_mut().push(p.clone());
+        let out = sess
+            .analyze_with_progress(
+                "d1",
+                &d1,
+                AnalyzeSpec {
+                    name: "beam_progress".into(),
+                    physics: Physics::SolidMechanics,
+                    solid_material: Some(serde_json::json!("structural_steel")),
+                    fluid_material: None,
+                    boundary_conditions: vec![
+                        BcSpec {
+                            id: "fix".into(),
+                            kind: "fixed".into(),
+                            targets: vec!["root_mount".into()],
+                            values: BTreeMap::new(),
+                        },
+                        BcSpec {
+                            id: "load".into(),
+                            kind: "force".into(),
+                            targets: vec!["tip_load".into()],
+                            values: BTreeMap::from([("z".into(), BcValue::new(-200.0, "N"))]),
+                        },
+                    ],
+                    voxel_size_mm: Some(2.5),
+                    fluid_domain_mm: None,
+                    modal_modes: 0,
+                    enable_sbm: false,
+                    enable_agfem: false,
+                    refine_hotspots: 0,
+                },
+                None,
+                Some(&cb),
+            )
+            .unwrap();
+        let samples = seen.into_inner();
+        assert!(!samples.is_empty(), "expected live progress samples");
+        assert!(
+            samples.iter().all(|p| p.fraction.is_none()),
+            "structural PCG must not fabricate a completion fraction: {samples:?}"
+        );
+        let field_names: Vec<&str> = out.result_fields.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(
+            field_names,
+            vec![
+                "von_mises_pa",
+                "displacement",
+                "displacement_magnitude",
+                "safety_factor"
+            ]
+        );
+
+        // Multi-field probe returns every result field with units.
+        let probe = sess
+            .probe(
+                &out.summary.study_id,
+                ProbeQuery {
+                    points_m: vec![[0.05, 0.005, 0.005]],
+                    regions: vec![],
+                    top_k_hotspots: 0,
+                },
+            )
+            .unwrap();
+        assert_eq!(probe.points.len(), 1);
+        let probe_names: Vec<&str> = probe.points[0]
+            .fields
+            .iter()
+            .map(|f| f.name.as_str())
+            .collect();
+        assert!(probe_names.contains(&"von_mises_pa"), "{probe_names:?}");
+        assert!(probe_names.contains(&"displacement"), "{probe_names:?}");
+        assert!(
+            probe_names.contains(&"displacement_magnitude"),
+            "{probe_names:?}"
+        );
+        assert!(probe_names.contains(&"safety_factor"), "{probe_names:?}");
+
+        // 2. Material without yield_strength_pa omits safety_factor instead of fabricating it.
+        let mut no_yield_mat = Material::structural_steel();
+        no_yield_mat.name = "Brittle Ceramic".into();
+        no_yield_mat.yield_strength_pa = None;
+        let out_ny = sess
+            .analyze(
+                "d1",
+                &d1,
+                AnalyzeSpec {
+                    name: "beam_no_yield".into(),
+                    physics: Physics::SolidMechanics,
+                    solid_material: Some(serde_json::to_value(&no_yield_mat).unwrap()),
+                    fluid_material: None,
+                    boundary_conditions: vec![
+                        BcSpec {
+                            id: "fix".into(),
+                            kind: "fixed".into(),
+                            targets: vec!["root_mount".into()],
+                            values: BTreeMap::new(),
+                        },
+                        BcSpec {
+                            id: "load".into(),
+                            kind: "force".into(),
+                            targets: vec!["tip_load".into()],
+                            values: BTreeMap::from([("z".into(), BcValue::new(-200.0, "N"))]),
+                        },
+                    ],
+                    voxel_size_mm: Some(2.5),
+                    fluid_domain_mm: None,
+                    modal_modes: 0,
+                    enable_sbm: false,
+                    enable_agfem: false,
+                    refine_hotspots: 0,
+                },
+            )
+            .unwrap();
+        assert!(
+            !out_ny
+                .result_fields
+                .iter()
+                .any(|f| f.name == "safety_factor"),
+            "safety_factor must be absent when material has no yield strength: {:?}",
+            out_ny.result_fields
+        );
+        assert!(
+            sess.extract_field(&out_ny.summary.study_id, "safety_factor")
+                .is_err()
+        );
+
+        // 3. Modal-only solve (supports, no load, modal_modes = 2) produces modes, modal_confidence,
+        //    and mode_shape_1..2 with no static von_mises_pa.
+        let out_modal = sess
+            .analyze(
+                "d1",
+                &d1,
+                AnalyzeSpec {
+                    name: "beam_modal_only".into(),
+                    physics: Physics::SolidMechanics,
+                    solid_material: Some(serde_json::json!("structural_steel")),
+                    fluid_material: None,
+                    boundary_conditions: vec![BcSpec {
+                        id: "fix".into(),
+                        kind: "fixed".into(),
+                        targets: vec!["root_mount".into()],
+                        values: BTreeMap::new(),
+                    }],
+                    voxel_size_mm: Some(3.0),
+                    fluid_domain_mm: None,
+                    modal_modes: 2,
+                    enable_sbm: false,
+                    enable_agfem: false,
+                    refine_hotspots: 0,
+                },
+            )
+            .unwrap();
+        assert_eq!(out_modal.summary.modes.len(), 2);
+        assert!(out_modal.summary.modal_confidence.is_some());
+        let modal_fields: Vec<&str> = out_modal
+            .result_fields
+            .iter()
+            .map(|f| f.name.as_str())
+            .collect();
+        assert_eq!(modal_fields, vec!["mode_shape_1", "mode_shape_2"]);
+        let prim = sess
+            .extract_primary_field(&out_modal.summary.study_id, Physics::SolidMechanics)
+            .expect("modal-only primary field");
+        assert_eq!(prim.field_name, "mode_shape_1");
+        assert_eq!(prim.components, 3);
+        let modal_text = format_summary_for_agent("d1", &out_modal);
+        assert!(modal_text.contains("natural frequencies"), "{modal_text}");
+        assert!(modal_text.contains("mode 1:"), "{modal_text}");
+        assert!(modal_text.contains("mode_shape_1"), "{modal_text}");
+
+        // 4. Thermal summary includes heat_flux_magnitude and both thermal fields.
+        let out_th = sess
+            .analyze(
+                "d1",
+                &d1,
+                AnalyzeSpec {
+                    name: "beam_thermal".into(),
+                    physics: Physics::HeatTransfer,
+                    solid_material: Some(serde_json::json!("copper")),
+                    fluid_material: None,
+                    boundary_conditions: vec![
+                        BcSpec {
+                            id: "hot".into(),
+                            kind: "temperature".into(),
+                            targets: vec!["root_mount".into()],
+                            values: BTreeMap::from([("T".into(), BcValue::new(100.0, "C"))]),
+                        },
+                        BcSpec {
+                            id: "cold".into(),
+                            kind: "temperature".into(),
+                            targets: vec!["tip_load".into()],
+                            values: BTreeMap::from([("T".into(), BcValue::new(20.0, "C"))]),
+                        },
+                    ],
+                    voxel_size_mm: Some(2.5),
+                    fluid_domain_mm: None,
+                    modal_modes: 0,
+                    enable_sbm: false,
+                    enable_agfem: false,
+                    refine_hotspots: 0,
+                },
+            )
+            .unwrap();
+        let th_fields: Vec<&str> = out_th
+            .result_fields
+            .iter()
+            .map(|f| f.name.as_str())
+            .collect();
+        assert_eq!(th_fields, vec!["temperature_k", "heat_flux_magnitude"]);
+        let th_text = format_summary_for_agent("d1", &out_th);
+        assert!(th_text.contains("temperature:"), "{th_text}");
+        assert!(th_text.contains("peak heat flux magnitude:"), "{th_text}");
+        assert!(th_text.contains("heat_flux_magnitude"), "{th_text}");
+
+        // 5. Capabilities text lists result fields for every physics.
+        let caps_txt = format_capabilities_for_agent();
+        for want in [
+            "result fields:",
+            "von_mises_pa",
+            "displacement",
+            "displacement_magnitude",
+            "safety_factor",
+            "mode_shape_<n>",
+            "temperature_k",
+            "heat_flux_magnitude",
+            "velocity",
+            "velocity_mag_m_s",
+            "pressure_pa",
+        ] {
+            assert!(caps_txt.contains(want), "missing {want} in:\n{caps_txt}");
+        }
+    }
+
+    #[test]
+    fn fluid_and_cht_summaries_include_all_new_fields_and_estimates() {
+        let block = Design::build("cuboid([10.0, 10.0, 10.0], [22.0, 22.0, 22.0])").unwrap();
+        let mut sess = ClayBlocksSession::new(512 * 1024 * 1024);
+        let domain = Some([[0.0f32, 0.0, 0.0], [48.0, 32.0, 32.0]]);
+
+        let out_fluid = sess
+            .analyze(
+                "d_blk",
+                &block,
+                AnalyzeSpec {
+                    name: "block_fluid".into(),
+                    physics: Physics::FluidFlow,
+                    solid_material: None,
+                    fluid_material: Some(serde_json::json!("air_20c")),
+                    boundary_conditions: vec![
+                        BcSpec {
+                            id: "inlet".into(),
+                            kind: "velocity_inlet".into(),
+                            targets: vec!["x_min".into()],
+                            values: BTreeMap::from([("U".into(), BcValue::new(1.0, "m/s"))]),
+                        },
+                        BcSpec {
+                            id: "outlet".into(),
+                            kind: "pressure_outlet".into(),
+                            targets: vec!["x_max".into()],
+                            values: BTreeMap::from([("p".into(), BcValue::new(0.0, "Pa"))]),
+                        },
+                    ],
+                    voxel_size_mm: Some(4.0),
+                    fluid_domain_mm: domain,
+                    modal_modes: 0,
+                    enable_sbm: false,
+                    enable_agfem: false,
+                    refine_hotspots: 0,
+                },
+            )
+            .unwrap();
+        let fl_fields: Vec<&str> = out_fluid
+            .result_fields
+            .iter()
+            .map(|f| f.name.as_str())
+            .collect();
+        assert_eq!(
+            fl_fields,
+            vec!["velocity", "velocity_mag_m_s", "pressure_pa"]
+        );
+        let fl_text = format_summary_for_agent("d_blk", &out_fluid);
+        assert!(fl_text.contains("max velocity:"), "{fl_text}");
+        assert!(fl_text.contains("flow regime:"), "{fl_text}");
+        assert!(fl_text.contains("velocity_mag_m_s"), "{fl_text}");
+        assert!(fl_text.contains("pressure_pa"), "{fl_text}");
+
+        let out_cht = sess
+            .analyze(
+                "d_blk",
+                &block,
+                AnalyzeSpec {
+                    name: "block_cht".into(),
+                    physics: Physics::ConjugateHeatTransfer,
+                    solid_material: Some(serde_json::json!("aluminum_6061_t6")),
+                    fluid_material: Some(serde_json::json!("air_20c")),
+                    boundary_conditions: vec![
+                        BcSpec {
+                            id: "inlet".into(),
+                            kind: "velocity_inlet".into(),
+                            targets: vec!["x_min".into()],
+                            values: BTreeMap::from([
+                                ("U".into(), BcValue::new(1.0, "m/s")),
+                                ("T".into(), BcValue::new(20.0, "C")),
+                            ]),
+                        },
+                        BcSpec {
+                            id: "outlet".into(),
+                            kind: "pressure_outlet".into(),
+                            targets: vec!["x_max".into()],
+                            values: BTreeMap::from([("p".into(), BcValue::new(0.0, "Pa"))]),
+                        },
+                        BcSpec {
+                            id: "heater".into(),
+                            kind: "heat_generation".into(),
+                            targets: vec![],
+                            values: BTreeMap::from([("q".into(), BcValue::new(1e5, "W/m^3"))]),
+                        },
+                    ],
+                    voxel_size_mm: Some(4.0),
+                    fluid_domain_mm: domain,
+                    modal_modes: 0,
+                    enable_sbm: false,
+                    enable_agfem: false,
+                    refine_hotspots: 0,
+                },
+            )
+            .unwrap();
+        let cht_fields: Vec<&str> = out_cht
+            .result_fields
+            .iter()
+            .map(|f| f.name.as_str())
+            .collect();
+        assert_eq!(
+            cht_fields,
+            vec![
+                "temperature_k",
+                "velocity",
+                "velocity_mag_m_s",
+                "pressure_pa"
+            ]
+        );
+        let cht_text = format_summary_for_agent("d_blk", &out_cht);
+        assert!(cht_text.contains("temperature:"), "{cht_text}");
+        assert!(cht_text.contains("max velocity:"), "{cht_text}");
+        assert!(cht_text.contains("flow regime:"), "{cht_text}");
+        assert!(cht_text.contains("temperature_k"), "{cht_text}");
+        assert!(cht_text.contains("pressure_pa"), "{cht_text}");
     }
 }
 

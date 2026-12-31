@@ -811,6 +811,22 @@ fn analyze_progress_sidecar_script_path_and_cancellation() {
             .any(|p| p["progressToken"] == "tok-beam"),
         "expected progress notifications, got: {progress_msgs:?}"
     );
+    // Real solver progress: at least one phase from Blocks' solver (e.g. structural_pcg / grid_build),
+    // and never a fabricated `total: 100.0` for residual-driven structural PCG.
+    assert!(
+        progress_msgs.iter().any(|p| {
+            p["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("structural_pcg") || m.contains("grid_build"))
+        }),
+        "expected real Blocks solver phase in progress notifications: {progress_msgs:?}"
+    );
+    assert!(
+        progress_msgs
+            .iter()
+            .all(|p| p.get("total").is_none() || p["total"].is_null()),
+        "structural PCG must not fabricate a total percentage: {progress_msgs:?}"
+    );
     assert_ne!(analyze_reply["result"]["isError"], true, "{analyze_reply}");
     let out_text = text_of(&analyze_reply);
     assert!(
@@ -818,9 +834,11 @@ fn analyze_progress_sidecar_script_path_and_cancellation() {
         "{out_text}"
     );
 
-    // Verify sidecar JSON and companion field binary written next to beam.rhai (U-C1).
+    // Verify sidecar JSON and ALL companion field binaries written next to beam.rhai (U-C1).
     let sidecar_path = dir.join("beam.blocks-results.json");
     assert!(sidecar_path.exists());
+    // Live progress sidecar must be cleaned up once the solve finishes.
+    assert!(!dir.join("beam.blocks-progress.json").exists());
     let sidecar: Value =
         serde_json::from_str(&std::fs::read_to_string(&sidecar_path).unwrap()).unwrap();
     assert_eq!(sidecar["schema_version"], 1);
@@ -845,6 +863,128 @@ fn analyze_progress_sidecar_script_path_and_cancellation() {
         dir.join(field_file).exists(),
         "missing field file {field_file}"
     );
+    let fields = sidecar["fields"].as_array().unwrap();
+    let field_names: Vec<&str> = fields
+        .iter()
+        .map(|f| f["field_name"].as_str().unwrap())
+        .collect();
+    assert!(field_names.contains(&"von_mises_pa"), "{field_names:?}");
+    assert!(field_names.contains(&"displacement"), "{field_names:?}");
+    assert!(
+        field_names.contains(&"displacement_magnitude"),
+        "{field_names:?}"
+    );
+    assert!(field_names.contains(&"safety_factor"), "{field_names:?}");
+    for f in fields {
+        let fname = f["file"].as_str().unwrap();
+        assert!(dir.join(fname).exists(), "missing field binary {fname}");
+    }
+
+    // Verify thermal, modal-only, fluid, and CHT summaries over stdio include new fields & estimates.
+    let (err, th_text, _) = s.call(
+        "analyze",
+        json!({
+            "design": "d1",
+            "physics": "heat_transfer",
+            "solid_material": "copper",
+            "boundary_conditions": [
+                { "id": "hot", "type": "temperature", "targets": ["root"], "values": { "T": { "value": 100.0, "unit": "C" } } },
+                { "id": "cold", "type": "temperature", "targets": ["tip"], "values": { "T": { "value": 20.0, "unit": "C" } } }
+            ],
+            "voxel_size_mm": 2.5
+        }),
+    );
+    assert!(!err, "thermal analyze failed: {th_text}");
+    assert!(th_text.contains("temperature_k"), "{th_text}");
+    assert!(th_text.contains("heat_flux_magnitude"), "{th_text}");
+    assert!(th_text.contains("peak heat flux magnitude:"), "{th_text}");
+
+    let (err, modal_text, _) = s.call(
+        "analyze",
+        json!({
+            "design": "d1",
+            "physics": "solid_mechanics",
+            "solid_material": "structural_steel",
+            "boundary_conditions": [
+                { "id": "fix_root", "type": "fixed", "targets": ["root"], "values": {} }
+            ],
+            "voxel_size_mm": 3.0,
+            "modal_modes": 2
+        }),
+    );
+    assert!(!err, "modal-only analyze failed: {modal_text}");
+    assert!(modal_text.contains("natural frequencies"), "{modal_text}");
+    assert!(modal_text.contains("mode 1:"), "{modal_text}");
+    assert!(modal_text.contains("mode_shape_1"), "{modal_text}");
+    assert!(modal_text.contains("confidence report:"), "{modal_text}");
+
+    // Fluid and CHT over stdio include their new fields and estimates.
+    let (err, b_blk, _) = s.call(
+        "build",
+        json!({"script": "cuboid([10.0, 10.0, 10.0], [22.0, 22.0, 22.0])"}),
+    );
+    assert!(!err, "build fluid block failed: {b_blk}");
+    let (err, fl_text, _) = s.call(
+        "analyze",
+        json!({
+            "design": "d2",
+            "physics": "fluid_flow",
+            "fluid_material": "air_20c",
+            "fluid_domain_mm": [[0.0, 0.0, 0.0], [48.0, 32.0, 32.0]],
+            "boundary_conditions": [
+                { "id": "inlet", "type": "velocity_inlet", "targets": ["x_min"], "values": { "U": { "value": 1.0, "unit": "m/s" } } },
+                { "id": "outlet", "type": "pressure_outlet", "targets": ["x_max"], "values": { "p": { "value": 0.0, "unit": "Pa" } } }
+            ],
+            "voxel_size_mm": 4.0
+        }),
+    );
+    assert!(!err, "fluid analyze failed: {fl_text}");
+    assert!(fl_text.contains("max velocity:"), "{fl_text}");
+    assert!(fl_text.contains("flow regime:"), "{fl_text}");
+    assert!(fl_text.contains("velocity_mag_m_s"), "{fl_text}");
+    assert!(fl_text.contains("pressure_pa"), "{fl_text}");
+
+    let (err, cht_text, _) = s.call(
+        "analyze",
+        json!({
+            "design": "d2",
+            "physics": "conjugate_heat_transfer",
+            "solid_material": "aluminum_6061_t6",
+            "fluid_material": "air_20c",
+            "fluid_domain_mm": [[0.0, 0.0, 0.0], [48.0, 32.0, 32.0]],
+            "boundary_conditions": [
+                { "id": "inlet", "type": "velocity_inlet", "targets": ["x_min"], "values": { "U": { "value": 1.0, "unit": "m/s" }, "T": { "value": 20.0, "unit": "C" } } },
+                { "id": "outlet", "type": "pressure_outlet", "targets": ["x_max"], "values": { "p": { "value": 0.0, "unit": "Pa" } } },
+                { "id": "heater", "type": "heat_generation", "targets": [], "values": { "q": { "value": 1e5, "unit": "W/m^3" } } }
+            ],
+            "voxel_size_mm": 4.0
+        }),
+    );
+    assert!(!err, "cht analyze failed: {cht_text}");
+    assert!(cht_text.contains("temperature:"), "{cht_text}");
+    assert!(cht_text.contains("max velocity:"), "{cht_text}");
+    assert!(cht_text.contains("temperature_k"), "{cht_text}");
+    assert!(cht_text.contains("pressure_pa"), "{cht_text}");
+
+    // Verify `clay-view` sidecar cancel sentinel (`beam.blocks-cancel`) cancels an analysis cleanly
+    // and removes both `.blocks-progress.json` and `.blocks-cancel` afterwards.
+    std::fs::write(dir.join("beam.blocks-cancel"), "cancel from clay-view\n").unwrap();
+    let (err, sidecar_cancel_text, _) = s.call(
+        "analyze",
+        json!({
+            "design": "d1",
+            "solid_material": "structural_steel",
+            "boundary_conditions": bcs,
+            "voxel_size_mm": 1.0,
+            "script_path": "beam.rhai"
+        }),
+    );
+    assert!(
+        err && sidecar_cancel_text.to_ascii_lowercase().contains("cancel"),
+        "expected sidecar cancel file to abort analyze: {sidecar_cancel_text}"
+    );
+    assert!(!dir.join("beam.blocks-progress.json").exists());
+    assert!(!dir.join("beam.blocks-cancel").exists());
 
     // Verify MCP cancellation notification + unrelated tool concurrency (U-C4).
     s.next += 1;
@@ -897,15 +1037,15 @@ fn analyze_progress_sidecar_script_path_and_cancellation() {
     let _ = got_cancel_req;
 
     // Subsequent build & quick analyze after cancellation still work cleanly.
-    let (err, b2, _) = s.call(
+    let (err, b3, _) = s.call(
         "build",
         json!({"script": "cuboid([0, 0, 0], [40, 10, 10])"}),
     );
-    assert!(!err, "build after cancel failed: {b2}");
-    let (err, a2, _) = s.call(
+    assert!(!err, "build after cancel failed: {b3}");
+    let (err, a3, _) = s.call(
         "analyze",
         json!({
-            "design": "d2",
+            "design": "d3",
             "solid_material": "aluminum_6061_t6",
             "boundary_conditions": [
                 { "id": "fix", "type": "fixed", "targets": ["x_min"], "values": {} },
@@ -914,7 +1054,7 @@ fn analyze_progress_sidecar_script_path_and_cancellation() {
             "voxel_size_mm": 2.5
         }),
     );
-    assert!(!err, "analyze after cancel failed: {a2}");
+    assert!(!err, "analyze after cancel failed: {a3}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

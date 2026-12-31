@@ -15,12 +15,15 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use blocks_session::{SafeBlocksSession, resolve_contained_path, resolve_export_dir};
 use clay_blocks::{
-    AnalyzeSpec, BcSpec, BcValue, BundleGeometryKind, format_capabilities_for_agent,
-    format_summary_for_agent, write_results_sidecar,
+    AnalysisProgressFile, AnalyzeSpec, BcSpec, BcValue, BlocksSolveProgress, BundleGeometryKind,
+    cancel_sidecar_path, format_capabilities_for_agent, format_summary_for_agent,
+    remove_progress_and_cancel_sidecars, write_progress_sidecar, write_results_sidecar,
+    write_results_sidecar_with_fields,
 };
 use clay_core::{Design, Format, Overrides, Section, View};
 use designs::Built;
@@ -189,7 +192,7 @@ struct AnalyzeBcValueArg {
     /// pressure/traction: "Pa", "kPa", "MPa", "GPa", "bar";
     /// displacement: "m", "mm", "cm", "um"; gravity: "m/s^2", "g";
     /// temperature: "K", "C"; convection h: "W/(m^2*K)";
-    /// heat flux: "W/m^2", "kW/m^2", "mW/mm^2";
+    /// heat flux: "W/m^2", "kW/m^2", "mW/mm^2"; total heat power Q: "W", "kW", "mW";
     /// heat generation: "W/m^3", "kW/m^3", "W/cm^3";
     /// velocity: "m/s", "mm/s"; body force: "N/m^3".
     unit: String,
@@ -240,7 +243,9 @@ struct AnalyzeRequest {
     voxel_size_mm: Option<f32>,
     /// Optional fluid/CHT domain bounding box `[[min_x, min_y, min_z], [max_x, max_y, max_z]]` in mm.
     fluid_domain_mm: Option<[[f32; 3]; 2]>,
-    /// Number of lowest natural frequencies to compute (dimensionless count, default 0).
+    /// Number of lowest natural frequencies to compute (dimensionless count, 0..=12, default 0).
+    /// A solid_mechanics study with supports, no loads, and `modal_modes > 0` runs a modal-only
+    /// solve (computing frequencies, mode_shape_1..k, and modal confidence without a static stage).
     modal_modes: Option<usize>,
     /// Enable Shifted Boundary Method curved Dirichlet shift (default false).
     enable_sbm: Option<bool>,
@@ -250,8 +255,9 @@ struct AnalyzeRequest {
     refine_hotspots: Option<usize>,
     /// Optional relative path (inside the server's working directory) to the `.rhai` design script
     /// file on disk. When provided (or when a unique `.rhai` file in the working directory matches
-    /// the design script), a `<stem>.blocks-results.json` sidecar and companion field file are
-    /// written next to the script for `clay-view` to display.
+    /// the design script), `<stem>.blocks-results.json`, all extracted field binaries
+    /// (`<stem>.blocks-field.<field>.f32`), and live `<stem>.blocks-progress.json` (with
+    /// cancellation support from `clay-view`) are written next to the script.
     script_path: Option<String>,
 }
 
@@ -553,6 +559,39 @@ fn find_matching_script_in_cwd(cwd: &Path, script: &str) -> Option<PathBuf> {
         }
     }
     matched
+}
+
+/// Format a live `BlocksSolveProgress` sample for MCP `notifications/progress` messages.
+fn format_progress_message(p: &BlocksSolveProgress) -> String {
+    let mut msg = if p.iteration == 0 {
+        format!("Phase: {}", p.phase)
+    } else if let Some(max) = p.max_iterations {
+        format!("{}: iter {}/{}", p.phase, p.iteration, max)
+    } else {
+        format!("{}: iter {}", p.phase, p.iteration)
+    };
+    if let Some(res) = p.residual {
+        msg.push_str(&format!(", residual {res:.2e}"));
+    }
+    msg
+}
+
+fn unix_time_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// RAII cleanup guard for `<stem>.blocks-progress.json` and `<stem>.blocks-cancel`.
+struct ProgressSidecarGuard(Option<PathBuf>);
+
+impl Drop for ProgressSidecarGuard {
+    fn drop(&mut self) {
+        if let Some(ref sp) = self.0 {
+            remove_progress_and_cancel_sidecars(sp);
+        }
+    }
 }
 
 /// Run CPU-heavy geometry work off the async runtime.
@@ -881,13 +920,17 @@ impl Clay {
     }
 
     #[tool(
-        description = "Run a quick inline engineering estimate (Blocks structural, thermal, fluid, \
-            or CHT) directly on a built Clay design's Fidget SDF. ±20% is a design target, not a \
-            measured guarantee; use for fast design iteration, not sign-off. Requires explicit \
-            material(s) and an explicit unit on every boundary-condition value (`{\"value\": ..., \
-            \"unit\": \"...\"}`). Echoes the material, voxel size, interpreted loads/supports with \
-            units, estimates, hotspots, study_id, and the full ConfidenceReport. Supports MCP \
-            progress notifications and cancellation.",
+        description = "Run a quick inline engineering estimate (Blocks structural, modal, thermal, \
+            fluid, or CHT) directly on a built Clay design's Fidget SDF. ±20% is a design target, \
+            not a measured guarantee; use for fast design iteration, not sign-off. Requires \
+            explicit material(s) and an explicit unit on every boundary-condition value \
+            (`{\"value\": ..., \"unit\": \"...\"}`). Supports modal-only solid_mechanics solves \
+            (supports, no loads, `modal_modes > 0`). Echoes the material, voxel size, interpreted \
+            loads/supports with units, estimates (including thermal heat flux, modal frequencies \
+            with convergence/residuals/modal confidence, fluid drag/velocity/Mach/Reynolds, and \
+            CHT coupled estimates), all available result fields, hotspots, study_id, and the full \
+            ConfidenceReport. Streams real solver progress via MCP notifications and supports \
+            cancellation.",
         annotations(read_only_hint = true)
     )]
     async fn analyze(
@@ -943,8 +986,13 @@ impl Clay {
             None => find_matching_script_in_cwd(&self.cwd, &d.design.script),
         };
 
+        let study_name = req.name.unwrap_or_else(|| format!("{design_id}_study"));
+        let physics_str = serde_json::to_value(physics)
+            .ok()
+            .and_then(|v| v.as_str().map(String::from))
+            .unwrap_or_else(|| format!("{physics:?}"));
         let spec = AnalyzeSpec {
-            name: req.name.unwrap_or_else(|| format!("{design_id}_study")),
+            name: study_name.clone(),
             physics,
             solid_material: req.solid_material,
             fluid_material: req.fluid_material,
@@ -970,7 +1018,8 @@ impl Clay {
             refine_hotspots: req.refine_hotspots.unwrap_or(0),
         };
 
-        // Bridge MCP cancellation token into an AtomicBool observed by Blocks (U-C4).
+        // Bridge MCP cancellation token AND optional `clay-view` cancel sidecar into an AtomicBool
+        // observed by Blocks (U-C4 / U-C6).
         let cancel = Arc::new(AtomicBool::new(false));
         if context.ct.is_cancelled() {
             cancel.store(true, Ordering::Relaxed);
@@ -983,73 +1032,172 @@ impl Clay {
             cancel_bridge.store(true, Ordering::Relaxed);
         });
 
-        // Optional MCP progress notifications while the solver runs (U-C4).
+        // Poll `<stem>.blocks-cancel` written by `clay-view` so UI cancellation aborts even
+        // during non-iterative solver phases (grid build, etc.).
+        let sidecar_cancel_watch = sidecar_script_path.clone().map(|sp| {
+            let cancel_path = cancel_sidecar_path(&sp);
+            let cancel_flag = Arc::clone(&cancel);
+            let ct = context.ct.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+                        _ = ct.cancelled() => break,
+                    }
+                    if cancel_path.exists() {
+                        cancel_flag.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                }
+            })
+        });
+
+        // Stream real Blocks `SolveProgress` samples to MCP `notifications/progress` without ever
+        // inventing a percentage when `fraction` is `None`.
         let progress_token = context.meta.get_progress_token();
-        let progress_done = Arc::new(AtomicBool::new(false));
+        let (prog_tx, prog_rx) = if progress_token.is_some() {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<BlocksSolveProgress>();
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
         if let Some(ref tok) = progress_token {
             let _ = context
                 .peer
                 .notify_progress(
                     ProgressNotificationParam::new(tok.clone(), 0.0)
-                        .with_total(100.0)
                         .with_message("Starting Blocks inline analysis"),
                 )
                 .await;
         }
-        let progress_task = progress_token.clone().map(|tok| {
-            let peer = context.peer.clone();
-            let done = Arc::clone(&progress_done);
-            let ct = context.ct.clone();
-            tokio::spawn(async move {
-                let start = tokio::time::Instant::now();
-                let mut tick: u32 = 0;
-                loop {
-                    tokio::select! {
-                        _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {}
-                        _ = ct.cancelled() => break,
+        let progress_task = match (progress_token.clone(), prog_rx) {
+            (Some(tok), Some(mut rx)) => {
+                let peer = context.peer.clone();
+                Some(tokio::spawn(async move {
+                    let mut seq: u64 = 0;
+                    while let Some(sample) = rx.recv().await {
+                        seq = seq.saturating_add(1);
+                        let msg = format_progress_message(&sample);
+                        let param = match sample.fraction {
+                            Some(frac) => ProgressNotificationParam::new(
+                                tok.clone(),
+                                (frac.clamp(0.0, 1.0)) * 100.0,
+                            )
+                            .with_total(100.0)
+                            .with_message(msg),
+                            None => ProgressNotificationParam::new(tok.clone(), seq as f64)
+                                .with_message(msg),
+                        };
+                        let _ = peer.notify_progress(param).await;
                     }
-                    if done.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    tick = tick.saturating_add(1);
-                    let pct = (10.0 + (tick as f64) * 5.0).min(95.0);
-                    let elapsed = start.elapsed().as_secs_f32();
-                    let _ = peer
-                        .notify_progress(
-                            ProgressNotificationParam::new(tok.clone(), pct)
-                                .with_total(100.0)
-                                .with_message(format!(
-                                    "Solving Blocks analysis ({elapsed:.1}s elapsed)"
-                                )),
-                        )
-                        .await;
-                }
-            })
-        });
+                    seq
+                }))
+            }
+            _ => None,
+        };
 
         let blocks = Arc::clone(&self.blocks);
         let did = design_id.clone();
         let cancel_solve = Arc::clone(&cancel);
         let script_for_sidecar = d.design.script.clone();
         let sidecar_target = sidecar_script_path.clone();
+        let started_unix_ms = unix_time_ms();
+        let pid = std::process::id();
 
         let mut handle = tokio::task::spawn_blocking(move || {
+            let _progress_guard = ProgressSidecarGuard(sidecar_target.clone());
+            if let Some(ref sp) = sidecar_target {
+                let _ = write_progress_sidecar(
+                    sp,
+                    &AnalysisProgressFile {
+                        schema_version: 1,
+                        design_id: did.clone(),
+                        physics: physics_str.clone(),
+                        study_name: study_name.clone(),
+                        pid,
+                        started_unix_ms,
+                        updated_unix_ms: started_unix_ms,
+                        progress: None,
+                    },
+                );
+            }
+
+            let cancel_file = sidecar_target.as_deref().map(cancel_sidecar_path);
+            let throttle =
+                std::cell::RefCell::new((String::new(), Instant::now() - Duration::from_secs(1)));
+
             blocks.with_session_cancellable(true, Some(cancel_solve.as_ref()), |sess| {
-                let output =
-                    sess.analyze_with_cancel(&did, &d.design, spec, Some(cancel_solve.as_ref()))?;
-                let sidecar_written = if let Some(ref sp) = sidecar_target {
-                    let field = sess
-                        .extract_primary_field(&output.summary.study_id, output.summary.physics);
-                    match write_results_sidecar(
-                        sp,
-                        &did,
-                        &script_for_sidecar,
-                        &output,
-                        field.as_ref(),
-                    ) {
-                        Ok(written) => Some(Ok(written)),
-                        Err(e) => Some(Err(e)),
+                let on_progress = |p: &BlocksSolveProgress| {
+                    if let Some(ref cf) = cancel_file
+                        && cf.exists()
+                    {
+                        cancel_solve.store(true, Ordering::Relaxed);
                     }
+                    let mut st = throttle.borrow_mut();
+                    let phase_changed = st.0 != p.phase;
+                    if !phase_changed && st.1.elapsed() < Duration::from_millis(120) {
+                        return;
+                    }
+                    st.0.clone_from(&p.phase);
+                    st.1 = Instant::now();
+                    drop(st);
+
+                    if let Some(ref tx) = prog_tx {
+                        let _ = tx.send(p.clone());
+                    }
+                    if let Some(ref sp) = sidecar_target {
+                        let _ = write_progress_sidecar(
+                            sp,
+                            &AnalysisProgressFile {
+                                schema_version: 1,
+                                design_id: did.clone(),
+                                physics: physics_str.clone(),
+                                study_name: study_name.clone(),
+                                pid,
+                                started_unix_ms,
+                                updated_unix_ms: unix_time_ms(),
+                                progress: Some(p.clone()),
+                            },
+                        );
+                    }
+                };
+
+                let output = sess.analyze_with_progress(
+                    &did,
+                    &d.design,
+                    spec,
+                    Some(cancel_solve.as_ref()),
+                    Some(&on_progress),
+                )?;
+
+                let sidecar_written = if let Some(ref sp) = sidecar_target {
+                    let res = match sess.extract_all_fields(&output.summary.study_id) {
+                        Ok(all) if !all.is_empty() => {
+                            let refs: Vec<_> =
+                                all.iter().map(|(i, b)| (Some(i.clone()), b)).collect();
+                            write_results_sidecar_with_fields(
+                                sp,
+                                &did,
+                                &script_for_sidecar,
+                                &output,
+                                &refs,
+                            )
+                        }
+                        _ => {
+                            let field = sess.extract_primary_field(
+                                &output.summary.study_id,
+                                output.summary.physics,
+                            );
+                            write_results_sidecar(
+                                sp,
+                                &did,
+                                &script_for_sidecar,
+                                &output,
+                                field.as_ref(),
+                            )
+                        }
+                    };
+                    Some(res)
                 } else {
                     None
                 };
@@ -1070,11 +1218,20 @@ impl Clay {
             }
         };
 
-        progress_done.store(true, Ordering::Relaxed);
         cancel_task.abort();
-        if let Some(pt) = progress_task {
-            pt.abort();
+        if let Some(wt) = sidecar_cancel_watch {
+            wt.abort();
         }
+        let sent_seq = if let Some(pt) = progress_task {
+            if outcome.is_ok() {
+                pt.await.unwrap_or(0)
+            } else {
+                pt.abort();
+                0
+            }
+        } else {
+            0
+        };
         if let Some(tok) = progress_token {
             let msg = if outcome.is_ok() {
                 "Blocks analysis complete"
@@ -1086,9 +1243,7 @@ impl Clay {
             let _ = context
                 .peer
                 .notify_progress(
-                    ProgressNotificationParam::new(tok, 100.0)
-                        .with_total(100.0)
-                        .with_message(msg),
+                    ProgressNotificationParam::new(tok, (sent_seq + 1) as f64).with_message(msg),
                 )
                 .await;
         }
@@ -1158,7 +1313,8 @@ impl Clay {
     #[tool(
         description = "List what Blocks inline analysis supports: physics domains, accepted \
             boundary-condition types with value keys and SI units (plus Clay's unit conversions), \
-            the built-in material library ids, and solver options.",
+            available result fields with units and scalar/vector kinds, the built-in material \
+            library ids, and solver options.",
         annotations(read_only_hint = true)
     )]
     async fn analysis_capabilities(
@@ -1255,10 +1411,11 @@ impl ServerHandler for Clay {
                  (several views and sections), measure, fix, and export. To try other values of \
                  a script's parameters, `build` with `base` and `set` instead of resending it. \
                  For fast inline engineering checks during iteration, call `analysis_capabilities` \
-                 to see supported physics, boundary conditions, units and material ids, then \
-                 `analyze` (requires an explicit material and explicit units on every \
-                 boundary-condition value), `compare_studies` to compare two runs, and \
-                 `export_study_bundle` to write an inspection folder (`bundle.json`, \
+                 to see supported physics, boundary conditions, result fields, units and material \
+                 ids, then `analyze` (requires an explicit material and explicit units on every \
+                 boundary-condition value; supports structural, modal/modal-only, thermal, fluid \
+                 and CHT, with live progress and cancel), `compare_studies` to compare two runs, \
+                 and `export_study_bundle` to write an inspection folder (`bundle.json`, \
                  `blocks_estimate.json`, optional CSV/VTI fields for ParaView, and geometry or a \
                  labelled voxel proxy). Limits: Blocks is a quick inline estimate (±20% is a \
                  design target, not a measured guarantee or sign-off); for a full-fidelity solve, \

@@ -14,7 +14,7 @@ env:
   # Pinned acmeanvil/Blocks commit SHA expected at sibling path `../Blocks` by
   # `crates/clay-blocks/Cargo.toml` (`../../../Blocks/crates/...`).
   # To bump: push Blocks, run `git -C ../Blocks rev-parse HEAD`, and update this SHA.
-  BLOCKS_REV: 763906a09266721cbd83fb0159005f56ec76bd6a
+  BLOCKS_REV: e87026198a35a0ea2efdbd669ab1e8f0d7849ea7
 
 jobs:
   # Format, lint and the fast tests (everything but the design tasks).

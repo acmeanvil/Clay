@@ -1,8 +1,10 @@
-//! Detection and deserialization of `clay-mcp`'s Blocks analysis sidecar file
-//! (`<stem>.blocks-results.json`) written next to a `.rhai` design script (U-C1).
+//! Detection and deserialization of `clay-mcp`'s Blocks analysis sidecar files:
+//! - `<stem>.blocks-results.json` (completed results, all result fields, confidence, hotspots)
+//! - `<stem>.blocks-progress.json` (live progress for a running analysis)
+//! - `<stem>.blocks-cancel` (cancel request written by `clay-view` and observed by `clay-mcp`)
 
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 
@@ -22,6 +24,23 @@ pub struct AnalysisResults {
     pub boundary_conditions: Vec<InterpretedBcView>,
     #[serde(default)]
     pub field_data: Option<FieldDataRefView>,
+    /// All volumetric result fields available for this study, in capability order.
+    #[serde(default)]
+    pub fields: Vec<FieldDataRefView>,
+}
+
+impl AnalysisResults {
+    /// Every field file referenced by this results file, preferring the full `fields` list and
+    /// falling back to the legacy single `field_data` entry when `fields` is empty.
+    pub fn available_fields(&self) -> Vec<&FieldDataRefView> {
+        if !self.fields.is_empty() {
+            self.fields.iter().collect()
+        } else if let Some(fd) = &self.field_data {
+            vec![fd]
+        } else {
+            Vec::new()
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -48,6 +67,10 @@ pub struct InterpretedBcView {
 #[derive(Clone, Debug, Deserialize)]
 pub struct FieldDataRefView {
     pub field_name: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default = "default_scalar_kind")]
+    pub kind: String,
     pub unit: String,
     pub file: String,
     #[serde(default)]
@@ -63,6 +86,10 @@ pub struct FieldDataRefView {
 
 fn default_one_usize() -> usize {
     1
+}
+
+fn default_scalar_kind() -> String {
+    "scalar".into()
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -91,6 +118,17 @@ pub struct InterpretedFeatureView {
 }
 
 #[derive(Clone, Debug, Deserialize)]
+pub struct ModeInfoView {
+    pub index: usize,
+    pub frequency_hz: f64,
+    pub converged: bool,
+    #[serde(default)]
+    pub residual: Option<f64>,
+    #[serde(default)]
+    pub mesh_change_pct: Option<f64>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
 pub struct SolveSummaryView {
     pub study_id: String,
     pub physics: String,
@@ -104,6 +142,18 @@ pub struct SolveSummaryView {
     pub hotspots: Vec<HotspotView>,
     #[serde(default)]
     pub interpreted_features: Vec<InterpretedFeatureView>,
+    #[serde(default)]
+    pub fluid_viscosity_ratio: Option<f64>,
+    #[serde(default)]
+    pub fluid_physical_reynolds: Option<f64>,
+    #[serde(default)]
+    pub fluid_effective_reynolds: Option<f64>,
+    #[serde(default)]
+    pub modal_converged: Option<bool>,
+    #[serde(default)]
+    pub modes: Vec<ModeInfoView>,
+    #[serde(default)]
+    pub modal_confidence: Option<ConfidenceView>,
     pub confidence: ConfidenceView,
 }
 
@@ -130,6 +180,12 @@ pub struct EstimatesView {
     #[serde(default)]
     pub drag_force_n: Option<f64>,
     #[serde(default)]
+    pub drag_coefficient: Option<f64>,
+    #[serde(default)]
+    pub max_velocity_m_s: Option<f64>,
+    #[serde(default)]
+    pub max_mach: Option<f64>,
+    #[serde(default)]
     pub solve_time_ms: Option<f64>,
 }
 
@@ -145,7 +201,7 @@ pub struct HotspotView {
     pub entity_ref: Option<String>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct ConfidenceView {
     pub overall_grade: String,
     pub estimated_uncertainty: UncertaintyView,
@@ -157,7 +213,7 @@ pub struct ConfidenceView {
     pub escalation: EscalationView,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct UncertaintyView {
     #[serde(default)]
     pub primary_field_pct: Option<f32>,
@@ -166,7 +222,7 @@ pub struct UncertaintyView {
     pub method: String,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct ResolutionView {
     pub voxel_size_m: f32,
     pub active_bricks: usize,
@@ -178,17 +234,50 @@ pub struct ResolutionView {
     pub underresolved_regions: Vec<String>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct PhysicsFlagView {
     pub code: String,
     pub severity: String,
     pub message: String,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct EscalationView {
     pub recommended: bool,
     pub reason: String,
+}
+
+/// Live solver progress sample written to `<stem>.blocks-progress.json` by `clay-mcp`.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct SolveProgressView {
+    pub phase: String,
+    pub iteration: u64,
+    #[serde(default)]
+    pub max_iterations: Option<u64>,
+    #[serde(default)]
+    pub residual: Option<f64>,
+    #[serde(default)]
+    pub fraction: Option<f64>,
+}
+
+/// Live running-analysis descriptor read from `<stem>.blocks-progress.json`.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct AnalysisProgressView {
+    pub schema_version: u32,
+    #[serde(default)]
+    pub design_id: String,
+    #[serde(default)]
+    pub physics: String,
+    #[serde(default)]
+    pub study_name: String,
+    #[serde(default)]
+    pub pid: u32,
+    #[serde(default)]
+    pub started_unix_ms: u64,
+    #[serde(default)]
+    pub updated_unix_ms: u64,
+    #[serde(default)]
+    pub progress: Option<SolveProgressView>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -210,6 +299,101 @@ pub fn sidecar_path(script_path: &Path) -> PathBuf {
         .and_then(|s| s.to_str())
         .unwrap_or("design");
     script_path.with_file_name(format!("{stem}.blocks-results.json"))
+}
+
+/// Expected live progress JSON path (`<stem>.blocks-progress.json`) next to a `.rhai` script.
+pub fn progress_sidecar_path(script_path: &Path) -> PathBuf {
+    let stem = script_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("design");
+    script_path.with_file_name(format!("{stem}.blocks-progress.json"))
+}
+
+/// Expected cancel sentinel path (`<stem>.blocks-cancel`) next to a `.rhai` script.
+pub fn cancel_sidecar_path(script_path: &Path) -> PathBuf {
+    let stem = script_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("design");
+    script_path.with_file_name(format!("{stem}.blocks-cancel"))
+}
+
+/// Read `<stem>.blocks-progress.json` if present and valid. Returns `None` when no analysis is
+/// running or the file cannot be parsed.
+pub fn read_progress_file(path: &Path) -> Option<AnalysisProgressView> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let parsed: AnalysisProgressView = serde_json::from_str(&raw).ok()?;
+    if parsed.schema_version != 1 {
+        return None;
+    }
+    Some(parsed)
+}
+
+/// Request cancellation of a running analysis by writing `<stem>.blocks-cancel` atomically.
+pub fn request_analysis_cancel(script_path: &Path) -> Result<PathBuf, String> {
+    let path = cancel_sidecar_path(script_path);
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let body = format!("cancelled from clay-view at {ts}\n");
+    let tmp = path.with_file_name(format!(".blocks-cancel.tmp.{}", std::process::id()));
+    std::fs::write(&tmp, body.as_bytes())
+        .map_err(|e| format!("failed to write cancel file: {e}"))?;
+    std::fs::rename(&tmp, &path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("failed to finalize cancel file: {e}")
+    })?;
+    Ok(path)
+}
+
+/// Format live solver progress into a concise human-readable line without ever inventing a
+/// completion percentage when `fraction` is `None`.
+pub fn format_progress_line(prog: &AnalysisProgressView) -> String {
+    match &prog.progress {
+        None => "starting solver… (progress unknown)".into(),
+        Some(p) => {
+            let mut s = if p.iteration == 0 {
+                format!("phase: {}", p.phase)
+            } else if let Some(max) = p.max_iterations {
+                format!("{}: iter {}/{}", p.phase, p.iteration, max)
+            } else {
+                format!("{}: iter {}", p.phase, p.iteration)
+            };
+            if let Some(res) = p.residual {
+                s.push_str(&format!(" · residual {res:.2e}"));
+            }
+            if let Some(frac) = p.fraction
+                && frac.is_finite()
+            {
+                s.push_str(&format!(" · {:.0}%", frac.clamp(0.0, 1.0) * 100.0));
+            } else {
+                s.push_str(" · indeterminate");
+            }
+            s
+        }
+    }
+}
+
+/// Format a compact one-line confidence + uncertainty banner (used in the 3D viewport legend so
+/// results are never shown on screen without their confidence grade and uncertainty figures).
+pub fn format_confidence_banner(c: &ConfidenceView) -> String {
+    let grade = match c.overall_grade.as_str() {
+        "ballpark_reliable" => "Ballpark reliable",
+        "directional_only" => "Directional only",
+        "low_confidence" => "Low confidence",
+        other => other,
+    };
+    let primary = match c.estimated_uncertainty.primary_field_pct {
+        Some(v) => format!("±{v:.1}% primary"),
+        None => "primary: not estimated".into(),
+    };
+    let peak = match c.estimated_uncertainty.peak_gradient_pct {
+        Some(v) => format!(", ±{v:.1}% peak"),
+        None => ", peak: not estimated".into(),
+    };
+    format!("{grade} · {primary}{peak}")
 }
 
 /// Same FNV-1a 64-bit hex hash written by `clay-blocks::script_content_hash`.
@@ -248,7 +432,8 @@ pub fn check_freshness(
     Freshness::UpToDate
 }
 
-/// Parse an analysis results JSON file from disk.
+/// Parse an analysis results JSON file from disk. Refuses any file that lacks a confidence grade
+/// or uncertainty estimator method so results can never be displayed without them.
 pub fn read_results_file(path: &Path) -> Result<LoadedResults, String> {
     let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok();
     let raw = std::fs::read_to_string(path).map_err(|e| format!("cannot read results: {e}"))?;
@@ -259,6 +444,19 @@ pub fn read_results_file(path: &Path) -> Result<LoadedResults, String> {
             "unsupported results schema_version {} (expected 1)",
             data.schema_version
         ));
+    }
+    if data.summary.confidence.overall_grade.trim().is_empty() {
+        return Err("results file is missing confidence.overall_grade".into());
+    }
+    if data
+        .summary
+        .confidence
+        .estimated_uncertainty
+        .method
+        .trim()
+        .is_empty()
+    {
+        return Err("results file is missing confidence.estimated_uncertainty.method".into());
     }
     Ok(LoadedResults {
         path: path.to_path_buf(),
@@ -318,6 +516,9 @@ pub fn format_hotspot_value(hs: &HotspotView) -> String {
     match hs.quantity.as_str() {
         "von_mises_pa" => format!("{:.2} MPa", hs.value_si * 1e-6),
         "temperature_k" => format!("{:.2} K ({:.1} °C)", hs.value_si, hs.value_si - 273.15),
+        "heat_flux_magnitude" => format!("{:.2} W/m²", hs.value_si),
+        "displacement_magnitude" => format!("{:.4} mm", hs.value_si * 1e3),
+        "safety_factor" => format!("{:.2}", hs.value_si),
         "velocity_mag_m_s" => format!("{:.3} m/s", hs.value_si),
         "pressure_pa" => format!("{:.2} Pa", hs.value_si),
         _ => format!("{:.3e} SI", hs.value_si),
@@ -377,6 +578,9 @@ mod tests {
                         "resolved_area_m2": 0.0001
                     }
                 ],
+                "modes": [
+                    { "index": 1, "frequency_hz": 412.5, "converged": true, "residual": 1.2e-5, "mesh_change_pct": 1.4 }
+                ],
                 "confidence": {
                     "overall_grade": "directional_only",
                     "estimated_uncertainty": {
@@ -416,15 +620,45 @@ mod tests {
             ],
             "field_data": {
                 "field_name": "von_mises_pa",
+                "label": "Von Mises stress",
+                "kind": "scalar",
                 "unit": "Pa",
-                "file": "beam.blocks-field.f32",
+                "file": "beam.blocks-field.von_mises_pa.f32",
                 "origin_m": [0.0, 0.0, 0.0],
                 "voxel_size_m": 0.0025,
                 "dims": [48, 8, 8],
                 "components": 1,
                 "min_value": 0.0,
                 "max_value": 120e6
-            }
+            },
+            "fields": [
+                {
+                    "field_name": "von_mises_pa",
+                    "label": "Von Mises stress",
+                    "kind": "scalar",
+                    "unit": "Pa",
+                    "file": "beam.blocks-field.von_mises_pa.f32",
+                    "origin_m": [0.0, 0.0, 0.0],
+                    "voxel_size_m": 0.0025,
+                    "dims": [48, 8, 8],
+                    "components": 1,
+                    "min_value": 0.0,
+                    "max_value": 120e6
+                },
+                {
+                    "field_name": "displacement",
+                    "label": "Displacement",
+                    "kind": "vector",
+                    "unit": "m",
+                    "file": "beam.blocks-field.displacement.f32",
+                    "origin_m": [0.0, 0.0, 0.0],
+                    "voxel_size_m": 0.0025,
+                    "dims": [48, 8, 8],
+                    "components": 3,
+                    "min_value": 0.0,
+                    "max_value": 0.001
+                }
+            ]
         })
         .to_string()
     }
@@ -445,18 +679,39 @@ mod tests {
         assert_eq!(loaded.data.summary.study_id, "study_1");
         assert_eq!(loaded.data.summary.hotspots.len(), 1);
         assert_eq!(loaded.data.summary.interpreted_features.len(), 2);
+        assert_eq!(loaded.data.summary.modes.len(), 1);
         assert!(loaded.data.summary.confidence.escalation.recommended);
         assert_eq!(
             loaded.data.summary.confidence.estimated_uncertainty.method,
             "two_level"
         );
+        assert_eq!(loaded.data.available_fields().len(), 2);
+
+        let banner = format_confidence_banner(&loaded.data.summary.confidence);
+        assert!(
+            banner.contains("Directional only")
+                && banner.contains("±8.0% primary")
+                && banner.contains("peak: not estimated"),
+            "{banner}"
+        );
+
         let feat_line = format_interpreted_feature(&loaded.data.summary.interpreted_features[1]);
         assert!(
             feat_line.contains("load_tip (force) on [tip_load (100.0 mm²)]: z = -500 N"),
             "{feat_line}"
         );
-        assert_eq!(loaded.data.boundary_conditions.len(), 2);
-        assert!(loaded.data.field_data.is_some());
+
+        // Missing confidence grade or uncertainty method must be refused so results can never be
+        // shown without confidence grade and uncertainty figures.
+        let no_grade = sample_json(&hash).replace("\"directional_only\"", "\"\"");
+        let bad_path = dir.join("bad_grade.json");
+        std::fs::write(&bad_path, &no_grade).unwrap();
+        assert!(read_results_file(&bad_path).is_err());
+
+        let no_method = sample_json(&hash).replace("\"two_level\"", "\"\"");
+        let bad_method_path = dir.join("bad_method.json");
+        std::fs::write(&bad_method_path, &no_method).unwrap();
+        assert!(read_results_file(&bad_method_path).is_err());
 
         // The legacy `ready_for_puzzle` key is no longer accepted.
         let legacy = sample_json(&hash).replace("\"escalation\"", "\"ready_for_puzzle\"");
@@ -487,6 +742,66 @@ mod tests {
             ),
             Freshness::OutOfDate(_)
         ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn progress_sidecar_and_cancel_request_work_honestly() {
+        let dir = std::env::temp_dir().join(format!("clay-view-prog-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script_path = dir.join("part.rhai");
+        let prog_path = progress_sidecar_path(&script_path);
+        assert_eq!(prog_path, dir.join("part.blocks-progress.json"));
+
+        // Indeterminate progress (fraction = null) must never claim 0%.
+        std::fs::write(
+            &prog_path,
+            serde_json::json!({
+                "schema_version": 1,
+                "design_id": "d1",
+                "physics": "solid_mechanics",
+                "study_name": "bracket",
+                "pid": 1234,
+                "started_unix_ms": 1000,
+                "updated_unix_ms": 1500,
+                "progress": {
+                    "phase": "structural_pcg",
+                    "iteration": 24,
+                    "max_iterations": 500,
+                    "residual": 2.5e-4,
+                    "fraction": null
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let p = read_progress_file(&prog_path).unwrap();
+        let line = format_progress_line(&p);
+        assert!(line.contains("structural_pcg"), "{line}");
+        assert!(line.contains("iter 24/500"), "{line}");
+        assert!(line.contains("indeterminate"), "{line}");
+        assert!(!line.contains("0%"), "{line}");
+
+        // Determinate progress (LBM step fraction = 0.4) shows 40%.
+        let p_det = AnalysisProgressView {
+            progress: Some(SolveProgressView {
+                phase: "lbm_time_stepping".into(),
+                iteration: 400,
+                max_iterations: Some(1000),
+                residual: Some(1e-3),
+                fraction: Some(0.4),
+            }),
+            ..p
+        };
+        let line_det = format_progress_line(&p_det);
+        assert!(line_det.contains("40%"), "{line_det}");
+
+        // Cancel writes <stem>.blocks-cancel next to script.
+        let cancel_path = request_analysis_cancel(&script_path).unwrap();
+        assert_eq!(cancel_path, cancel_sidecar_path(&script_path));
+        assert!(cancel_path.is_file());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
