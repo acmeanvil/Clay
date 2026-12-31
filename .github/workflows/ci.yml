@@ -11,18 +11,35 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # Pinned acmeanvil/Blocks commit SHA expected at sibling path `../Blocks` by
+  # `crates/clay-blocks/Cargo.toml` (`../../../Blocks/crates/...`).
+  # To bump: push Blocks, run `git -C ../Blocks rev-parse HEAD`, and update this SHA.
+  BLOCKS_REV: 763906a09266721cbd83fb0159005f56ec76bd6a
 
 jobs:
   # Format, lint and the fast tests (everything but the design tasks).
   check:
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: Clay
     steps:
       - uses: actions/checkout@v4
+        with:
+          path: Clay
+      - name: Checkout pinned Blocks sibling
+        uses: actions/checkout@v4
+        with:
+          repository: acmeanvil/Blocks
+          ref: ${{ env.BLOCKS_REV }}
+          path: Blocks
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: Clay -> target
       - name: Format
         run: cargo fmt --all --check
       - name: Clippy
@@ -36,9 +53,22 @@ jobs:
   tasks:
     runs-on: ubuntu-latest
     timeout-minutes: 120
+    defaults:
+      run:
+        working-directory: Clay
     steps:
       - uses: actions/checkout@v4
+        with:
+          path: Clay
+      - name: Checkout pinned Blocks sibling
+        uses: actions/checkout@v4
+        with:
+          repository: acmeanvil/Blocks
+          ref: ${{ env.BLOCKS_REV }}
+          path: Blocks
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: Clay -> target
       - name: Task tests
         run: cargo test --release -p clay-tasks

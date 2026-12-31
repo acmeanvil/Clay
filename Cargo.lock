@@ -564,7 +564,11 @@ version = "0.1.0"
 dependencies = [
  "clay-core",
  "eframe",
+ "fidget",
+ "nalgebra",
  "png",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

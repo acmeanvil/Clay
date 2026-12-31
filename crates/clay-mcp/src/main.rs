@@ -8,14 +8,20 @@
 //! and `measure` together (guessing the id) gets the measurement once the build is done.
 //! Exports are written relative to the working directory the server was started in.
 
+mod blocks_session;
 mod designs;
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
-use clay_blocks::{AnalyzeSpec, BcSpec, ClayBlocksSession, format_summary_for_agent};
+use blocks_session::{SafeBlocksSession, resolve_contained_path, resolve_export_dir};
+use clay_blocks::{
+    AnalyzeSpec, BcSpec, BcValue, BundleGeometryKind, format_capabilities_for_agent,
+    format_summary_for_agent, write_results_sidecar,
+};
 use clay_core::{Design, Format, Overrides, Section, View};
 use designs::Built;
 use rmcp::handler::server::router::tool::ToolRouter;
@@ -23,7 +29,7 @@ use rmcp::handler::server::tool::ToolCallContext;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
-    ServerCapabilities, ServerConfig,
+    ProgressNotificationParam, ServerCapabilities, ServerConfig,
 };
 use rmcp::service::RequestContext;
 use rmcp::{
@@ -84,8 +90,9 @@ const WAIT_FOR_BUILD: std::time::Duration = std::time::Duration::from_secs(120);
 #[derive(Clone)]
 struct Clay {
     store: Arc<Mutex<Store>>,
-    /// Embedded in-process Blocks engine session (lazily initialized on first `analyze`).
-    blocks: Arc<Mutex<Option<ClayBlocksSession>>>,
+    /// Embedded in-process Blocks engine session (lazily initialized on first `analyze`,
+    /// isolated from panics and mutex poisoning).
+    blocks: Arc<SafeBlocksSession>,
     /// Woken whenever a build starts or finishes.
     built: Arc<tokio::sync::Notify>,
     cwd: PathBuf,
@@ -175,21 +182,39 @@ struct ExportRequest {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
+struct AnalyzeBcValueArg {
+    /// Numeric magnitude in the physical unit named by `unit`.
+    value: f64,
+    /// Explicit physical unit for `value`. Force: "N", "kN", "mN", "MN";
+    /// pressure/traction: "Pa", "kPa", "MPa", "GPa", "bar";
+    /// displacement: "m", "mm", "cm", "um"; gravity: "m/s^2", "g";
+    /// temperature: "K", "C"; convection h: "W/(m^2*K)";
+    /// heat flux: "W/m^2", "kW/m^2", "mW/mm^2";
+    /// heat generation: "W/m^3", "kW/m^3", "W/cm^3";
+    /// velocity: "m/s", "mm/s"; body force: "N/m^3".
+    unit: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct AnalyzeBcArg {
     /// Optional identifier for this BC (e.g. "fix_root").
     id: Option<String>,
-    /// Puzzle/Sprint feature type: "fixed", "force", "pressure", "traction", "gravity",
+    /// Feature type: "fixed", "displacement", "force", "pressure", "traction", "gravity",
     /// "temperature", "convection", "heat_flux", "heat_generation", "velocity_inlet",
-    /// "pressure_outlet", or "symmetry".
+    /// "pressure_outlet", "body_force", "symmetry", or "wall".
     #[serde(rename = "type")]
     kind: String,
     /// Target Clay `feature(...)` names or box face selectors ("x_min", "x_max", "y_min", "y_max", "z_min", "z_max").
     #[serde(default)]
     targets: Vec<String>,
-    /// SI parameter values (e.g. {"z": -500.0} for force [N], {"T": 373.15} for temperature [K],
-    /// {"h": 25.0, "T_inf": 293.15} for convection).
+    /// Parameter values, each with an explicit unit (`{"value": <number>, "unit": "<unit>"}`).
+    /// Examples: force `{"z": {"value": -500.0, "unit": "N"}}`,
+    /// pressure `{"p": {"value": 5.0, "unit": "MPa"}}`,
+    /// temperature `{"T": {"value": 100.0, "unit": "C"}}`,
+    /// convection `{"h": {"value": 25.0, "unit": "W/(m^2*K)"}, "T_inf": {"value": 20.0, "unit": "C"}}`.
     #[serde(default)]
-    values: std::collections::BTreeMap<String, f64>,
+    values: std::collections::BTreeMap<String, AnalyzeBcValueArg>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -202,25 +227,32 @@ struct AnalyzeRequest {
     /// Physics: "solid_mechanics" (default), "heat_transfer", "fluid_flow", or "conjugate_heat_transfer".
     physics: Option<String>,
     /// Solid material preset ("structural_steel", "aluminum_6061_t6", "titanium_ti6al4v", "copper")
-    /// or full SI Material JSON object.
+    /// or full SI Material JSON object. Required for solid_mechanics, heat_transfer, and
+    /// conjugate_heat_transfer (never silently defaulted).
     solid_material: Option<serde_json::Value>,
     /// Fluid material preset ("air_20c", "water_20c") or full SI Material JSON object.
+    /// Required for fluid_flow and conjugate_heat_transfer (never silently defaulted).
     fluid_material: Option<serde_json::Value>,
-    /// Boundary conditions & loads attached to Clay `feature(...)` names or face selectors.
+    /// Boundary conditions & loads attached to Clay `feature(...)` names or box face selectors.
     #[serde(default)]
     boundary_conditions: Vec<AnalyzeBcArg>,
     /// Fine voxel spacing in mm (default: auto-selected for ~250k active voxels).
     voxel_size_mm: Option<f32>,
     /// Optional fluid/CHT domain bounding box `[[min_x, min_y, min_z], [max_x, max_y, max_z]]` in mm.
     fluid_domain_mm: Option<[[f32; 3]; 2]>,
-    /// Number of lowest natural frequencies to preview (default 0).
+    /// Number of lowest natural frequencies to compute (dimensionless count, default 0).
     modal_modes: Option<usize>,
-    /// V2: Enable Shifted Boundary Method curved Dirichlet shift.
+    /// Enable Shifted Boundary Method curved Dirichlet shift (default false).
     enable_sbm: Option<bool>,
-    /// V2: Enable Cell Aggregation (AgFEM) exact cut-cell elasticity.
+    /// Enable Cell Aggregation (AgFEM) exact cut-cell elasticity (default false).
     enable_agfem: Option<bool>,
-    /// V2: Run 2-level h -> h/2 local patch refinement on top-N stress hotspots.
+    /// Number of top stress hotspots to refine with 2-level h -> h/2 patches (dimensionless count, default 0).
     refine_hotspots: Option<usize>,
+    /// Optional relative path (inside the server's working directory) to the `.rhai` design script
+    /// file on disk. When provided (or when a unique `.rhai` file in the working directory matches
+    /// the design script), a `<stem>.blocks-results.json` sidecar and companion field file are
+    /// written next to the script for `clay-view` to display.
+    script_path: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -234,15 +266,17 @@ struct CompareStudiesRequest {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct ExportPuzzleRequest {
-    /// Study id returned by `analyze` (e.g. "study_1").
+struct ExportStudyBundleRequest {
+    /// Study id returned by `analyze`.
     study_id: String,
-    /// Output directory for the Puzzle ADR 0101 Design Package (relative to server cwd).
+    /// Output directory relative to the server's working directory (absolute paths and '..' are rejected).
     out_dir: String,
-    /// Optional design name written into `design.json`.
+    /// Optional design name written into `bundle.json` and `design.json`.
     design_name: Option<String>,
-    /// Write `blocks_fields.vti` volumetric fields alongside the package (default true).
+    /// Write `blocks_fields.vti` and `blocks_fields.csv` volumetric fields alongside the bundle (default true).
     write_vti: Option<bool>,
+    /// Allow writing into an existing non-empty output directory (default false).
+    overwrite: Option<bool>,
 }
 
 fn ok(content: Vec<ContentBlock>) -> Result<CallToolResult, ErrorData> {
@@ -369,7 +403,7 @@ impl Clay {
     fn new(cwd: PathBuf) -> Self {
         Clay {
             store: Arc::default(),
-            blocks: Arc::new(Mutex::new(None)),
+            blocks: Arc::new(SafeBlocksSession::new(1024 * 1024 * 1024)),
             built: Arc::default(),
             cwd,
             tool_router: Self::tool_router(),
@@ -497,6 +531,28 @@ impl Clay {
 /// The number in an id such as `d3`.
 fn number(id: &str) -> Option<u64> {
     id.strip_prefix('d').and_then(|n| n.parse().ok())
+}
+
+/// Find a unique `.rhai` file directly in `cwd` whose contents match `script`, if any.
+fn find_matching_script_in_cwd(cwd: &Path, script: &str) -> Option<PathBuf> {
+    let target = script.trim();
+    let entries = std::fs::read_dir(cwd).ok()?;
+    let mut matched: Option<PathBuf> = None;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.extension().and_then(|e| e.to_str()) != Some("rhai") || !p.is_file() {
+            continue;
+        }
+        if let Ok(text) = std::fs::read_to_string(&p)
+            && text.trim() == target
+        {
+            if matched.is_some() {
+                return None;
+            }
+            matched = Some(p);
+        }
+    }
+    matched
 }
 
 /// Run CPU-heavy geometry work off the async runtime.
@@ -825,16 +881,19 @@ impl Clay {
     }
 
     #[tool(
-        description = "Run fast inline engineering analysis (Blocks C3D8I structural, thermal GMG, \
-            D3Q19 LBM fluid, or coupled CHT) directly on a built Clay design's Fidget SDF with zero \
-            meshing. Returns displacement (mm), peak von Mises stress (MPa), safety factor, \
-            temperatures, hotspots, study_id (for compare_studies / export_puzzle), and an honest \
-            ±20% ConfidenceReport.",
+        description = "Run a quick inline engineering estimate (Blocks structural, thermal, fluid, \
+            or CHT) directly on a built Clay design's Fidget SDF. ±20% is a design target, not a \
+            measured guarantee; use for fast design iteration, not sign-off. Requires explicit \
+            material(s) and an explicit unit on every boundary-condition value (`{\"value\": ..., \
+            \"unit\": \"...\"}`). Echoes the material, voxel size, interpreted loads/supports with \
+            units, estimates, hotspots, study_id, and the full ConfidenceReport. Supports MCP \
+            progress notifications and cancellation.",
         annotations(read_only_hint = true)
     )]
     async fn analyze(
         &self,
         Parameters(req): Parameters<AnalyzeRequest>,
+        context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
         let design_id = req.design.trim().to_string();
         let d = match self.design(&design_id).await {
@@ -848,7 +907,9 @@ impl Clay {
             .to_ascii_lowercase()
             .as_str()
         {
-            "solid_mechanics" | "structural" => serde_json::from_str("\"solid_mechanics\"").unwrap(),
+            "solid_mechanics" | "structural" => {
+                serde_json::from_str("\"solid_mechanics\"").unwrap()
+            }
             "heat_transfer" | "thermal" => serde_json::from_str("\"heat_transfer\"").unwrap(),
             "fluid_flow" | "fluid" | "cfd" => serde_json::from_str("\"fluid_flow\"").unwrap(),
             "conjugate_heat_transfer" | "cht" => {
@@ -860,6 +921,26 @@ impl Clay {
                      or conjugate_heat_transfer"
                 ));
             }
+        };
+
+        // Validate optional `script_path` with strict cwd containment (S-2) before solving.
+        let sidecar_script_path = match &req.script_path {
+            Some(raw) => {
+                let p = match resolve_contained_path(&self.cwd, raw, false) {
+                    Ok(p) => p,
+                    Err(e) => return fail(format!("Analyze failed: invalid script_path: {e}")),
+                };
+                if let Some(parent) = p.parent()
+                    && !parent.is_dir()
+                {
+                    return fail(format!(
+                        "Analyze failed: parent directory for script_path '{}' does not exist",
+                        raw.trim()
+                    ));
+                }
+                Some(p)
+            }
+            None => find_matching_script_in_cwd(&self.cwd, &d.design.script),
         };
 
         let spec = AnalyzeSpec {
@@ -874,7 +955,11 @@ impl Clay {
                     id: b.id.unwrap_or_else(|| "bc".into()),
                     kind: b.kind,
                     targets: b.targets,
-                    values: b.values,
+                    values: b
+                        .values
+                        .into_iter()
+                        .map(|(k, v)| (k, BcValue::new(v.value, v.unit)))
+                        .collect(),
                 })
                 .collect(),
             voxel_size_mm: req.voxel_size_mm,
@@ -885,26 +970,159 @@ impl Clay {
             refine_hotspots: req.refine_hotspots.unwrap_or(0),
         };
 
+        // Bridge MCP cancellation token into an AtomicBool observed by Blocks (U-C4).
+        let cancel = Arc::new(AtomicBool::new(false));
+        if context.ct.is_cancelled() {
+            cancel.store(true, Ordering::Relaxed);
+            return fail("Analyze failed: cancelled by client.");
+        }
+        let cancel_bridge = Arc::clone(&cancel);
+        let ct_watch = context.ct.clone();
+        let cancel_task = tokio::spawn(async move {
+            ct_watch.cancelled().await;
+            cancel_bridge.store(true, Ordering::Relaxed);
+        });
+
+        // Optional MCP progress notifications while the solver runs (U-C4).
+        let progress_token = context.meta.get_progress_token();
+        let progress_done = Arc::new(AtomicBool::new(false));
+        if let Some(ref tok) = progress_token {
+            let _ = context
+                .peer
+                .notify_progress(
+                    ProgressNotificationParam::new(tok.clone(), 0.0)
+                        .with_total(100.0)
+                        .with_message("Starting Blocks inline analysis"),
+                )
+                .await;
+        }
+        let progress_task = progress_token.clone().map(|tok| {
+            let peer = context.peer.clone();
+            let done = Arc::clone(&progress_done);
+            let ct = context.ct.clone();
+            tokio::spawn(async move {
+                let start = tokio::time::Instant::now();
+                let mut tick: u32 = 0;
+                loop {
+                    tokio::select! {
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {}
+                        _ = ct.cancelled() => break,
+                    }
+                    if done.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    tick = tick.saturating_add(1);
+                    let pct = (10.0 + (tick as f64) * 5.0).min(95.0);
+                    let elapsed = start.elapsed().as_secs_f32();
+                    let _ = peer
+                        .notify_progress(
+                            ProgressNotificationParam::new(tok.clone(), pct)
+                                .with_total(100.0)
+                                .with_message(format!(
+                                    "Solving Blocks analysis ({elapsed:.1}s elapsed)"
+                                )),
+                        )
+                        .await;
+                }
+            })
+        });
+
         let blocks = Arc::clone(&self.blocks);
         let did = design_id.clone();
-        let res = blocking(move || {
-            let mut guard = blocks.lock().unwrap();
-            let sess = guard.get_or_insert_with(|| ClayBlocksSession::new(1024 * 1024 * 1024));
-            sess.analyze(&did, &d.design, spec)
-        })
-        .await;
+        let cancel_solve = Arc::clone(&cancel);
+        let script_for_sidecar = d.design.script.clone();
+        let sidecar_target = sidecar_script_path.clone();
 
-        match res {
-            Ok(Ok(summary)) => ok(vec![ContentBlock::text(format_summary_for_agent(
-                &design_id, &summary,
-            ))]),
-            Ok(Err(e)) | Err(e) => fail(format!("Analyze failed: {e}")),
+        let mut handle = tokio::task::spawn_blocking(move || {
+            blocks.with_session_cancellable(true, Some(cancel_solve.as_ref()), |sess| {
+                let output =
+                    sess.analyze_with_cancel(&did, &d.design, spec, Some(cancel_solve.as_ref()))?;
+                let sidecar_written = if let Some(ref sp) = sidecar_target {
+                    let field = sess
+                        .extract_primary_field(&output.summary.study_id, output.summary.physics);
+                    match write_results_sidecar(
+                        sp,
+                        &did,
+                        &script_for_sidecar,
+                        &output,
+                        field.as_ref(),
+                    ) {
+                        Ok(written) => Some(Ok(written)),
+                        Err(e) => Some(Err(e)),
+                    }
+                } else {
+                    None
+                };
+                Ok((output, sidecar_written))
+            })
+        });
+
+        let outcome = tokio::select! {
+            res = &mut handle => {
+                match res {
+                    Ok(inner) => inner,
+                    Err(e) => Err(format!("the analysis task failed: {e}")),
+                }
+            }
+            _ = context.ct.cancelled() => {
+                cancel.store(true, Ordering::Relaxed);
+                Err("cancelled by client".to_string())
+            }
+        };
+
+        progress_done.store(true, Ordering::Relaxed);
+        cancel_task.abort();
+        if let Some(pt) = progress_task {
+            pt.abort();
+        }
+        if let Some(tok) = progress_token {
+            let msg = if outcome.is_ok() {
+                "Blocks analysis complete"
+            } else if cancel.load(Ordering::Relaxed) {
+                "Blocks analysis cancelled"
+            } else {
+                "Blocks analysis failed"
+            };
+            let _ = context
+                .peer
+                .notify_progress(
+                    ProgressNotificationParam::new(tok, 100.0)
+                        .with_total(100.0)
+                        .with_message(msg),
+                )
+                .await;
+        }
+
+        match outcome {
+            Ok((output, sidecar_written)) => {
+                let mut text = format_summary_for_agent(&design_id, &output);
+                if let Some(res) = sidecar_written {
+                    match res {
+                        Ok(path) => {
+                            let shown = path
+                                .strip_prefix(&self.cwd)
+                                .unwrap_or(&path)
+                                .display()
+                                .to_string();
+                            text.push_str(&format!("results file written: {shown}\n"));
+                        }
+                        Err(e) => {
+                            text.push_str(&format!(
+                                "warning: failed to write clay-view results file: {e}\n"
+                            ));
+                        }
+                    }
+                }
+                ok(vec![ContentBlock::text(text)])
+            }
+            Err(e) => fail(format!("Analyze failed: {e}")),
         }
     }
 
     #[tool(
         description = "Compare two analyzed Clay studies (mass, displacement, peak stress, safety \
-            factor, temperature, heat flow, or pressure drop deltas).",
+            factor, temperature, heat flow, or pressure drop deltas). Studies are quick inline \
+            estimates (±20% design target, not sign-off).",
         annotations(read_only_hint = true)
     )]
     async fn compare_studies(
@@ -913,17 +1131,18 @@ impl Clay {
     ) -> Result<CallToolResult, ErrorData> {
         let blocks = Arc::clone(&self.blocks);
         let res = blocking(move || {
-            let guard = blocks.lock().unwrap();
-            let sess = guard
-                .as_ref()
-                .ok_or_else(|| "no studies have been analyzed yet".to_string())?;
-            sess.compare(req.study_a.trim(), req.study_b.trim())
+            blocks.with_session(false, |sess| {
+                sess.compare(req.study_a.trim(), req.study_b.trim())
+            })
         })
         .await;
 
         match res {
             Ok(Ok(cmp)) => {
-                let mut text = format!("Comparison {} -> {} ({:?}):\n", cmp.study_a, cmp.study_b, cmp.physics);
+                let mut text = format!(
+                    "Comparison {} -> {} ({:?}):\n",
+                    cmp.study_a, cmp.study_b, cmp.physics
+                );
                 for d in &cmp.deltas {
                     text.push_str(&format!(
                         "- {}: {:.4e} -> {:.4e} {} ({:+.1}%)\n",
@@ -937,45 +1156,91 @@ impl Clay {
     }
 
     #[tool(
-        description = "Export an analyzed Clay design study as a complete Puzzle ADR 0101 Design \
-            Package (design.json, names.json, blocks_estimate.json with Gmsh BallControl hotspot \
-            refinement hints, optional blocks_fields.vti, and geometry) ready for Puzzle full-fidelity FEM."
+        description = "List what Blocks inline analysis supports: physics domains, accepted \
+            boundary-condition types with value keys and SI units (plus Clay's unit conversions), \
+            the built-in material library ids, and solver options.",
+        annotations(read_only_hint = true)
     )]
-    async fn export_puzzle(
+    async fn analysis_capabilities(
         &self,
-        Parameters(req): Parameters<ExportPuzzleRequest>,
+        Parameters(NoArguments {}): Parameters<NoArguments>,
     ) -> Result<CallToolResult, ErrorData> {
-        let out_dir = self.cwd.join(req.out_dir.trim());
+        ok(vec![ContentBlock::text(format_capabilities_for_agent())])
+    }
+
+    #[tool(
+        description = "Export an analyzed Clay study bundle for inspection (bundle.json, \
+            blocks_estimate.json, optional blocks_fields.vti and blocks_fields.csv viewable in \
+            ParaView, geometry or a labelled voxel proxy, plus design.json/names.json) into a \
+            contained relative directory under the server's working directory. This folder is \
+            for inspection only; for a full-fidelity solve, use Sprint's \"Export to Puzzle\"."
+    )]
+    async fn export_study_bundle(
+        &self,
+        Parameters(req): Parameters<ExportStudyBundleRequest>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let out_dir =
+            match resolve_export_dir(&self.cwd, &req.out_dir, req.overwrite.unwrap_or(false)) {
+                Ok(dir) => dir,
+                Err(e) => return fail(format!("Export study bundle failed: {e}")),
+            };
         let write_vti = req.write_vti.unwrap_or(true);
+        let overwrite = req.overwrite.unwrap_or(false);
         let blocks = Arc::clone(&self.blocks);
         let res = blocking(move || {
-            let guard = blocks.lock().unwrap();
-            let sess = guard
-                .as_ref()
-                .ok_or_else(|| "no studies have been analyzed yet".to_string())?;
-            sess.export_puzzle(
-                req.study_id.trim(),
-                &out_dir,
-                req.design_name.as_deref(),
-                write_vti,
-            )
+            blocks.with_session(false, |sess| {
+                sess.export_study_bundle(
+                    req.study_id.trim(),
+                    &out_dir,
+                    req.design_name.as_deref(),
+                    write_vti,
+                    overwrite,
+                )
+            })
         })
         .await;
 
         match res {
-            Ok(Ok(exp)) => ok(vec![ContentBlock::text(format!(
-                "Exported Puzzle ADR 0101 Design Package to {} ({} face signatures, {} Gmsh \
-                 hotspot controls{}).",
-                exp.package_dir.display(),
-                exp.face_signatures_count,
-                exp.mesh_controls_count,
+            Ok(Ok(exp)) => {
+                let geom_name = exp
+                    .geometry_file
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("geometry");
+                let geom_desc = match exp.geometry_kind {
+                    BundleGeometryKind::VoxelProxy => format!(
+                        "{geom_name} (voxel proxy — stair-stepped voxel surface, not design geometry)"
+                    ),
+                    BundleGeometryKind::SourceCopy => format!("{geom_name} (source geometry copy)"),
+                };
+                let mut fields = Vec::new();
                 if exp.vti_file.is_some() {
-                    ", blocks_fields.vti written"
-                } else {
-                    ""
+                    fields.push("blocks_fields.vti");
                 }
-            ))]),
-            Ok(Err(e)) | Err(e) => fail(format!("Export Puzzle failed: {e}")),
+                if exp.csv_file.is_some() {
+                    fields.push("blocks_fields.csv");
+                }
+                let fields_note = if fields.is_empty() {
+                    "none".to_string()
+                } else {
+                    fields.join(", ")
+                };
+                ok(vec![ContentBlock::text(format!(
+                    "Exported Blocks study bundle to {} ({} face signatures, {} hotspot refinement \
+                     suggestions).\n\
+                     manifest: bundle.json\n\
+                     estimate: blocks_estimate.json\n\
+                     fields: {fields_note}\n\
+                     geometry: {geom_desc}\n\
+                     Note: this study bundle is for inspection (estimate JSON, ParaView VTI/CSV \
+                     fields, and geometry/proxy). For a full-fidelity solve, use Sprint's \
+                     \"Export to Puzzle\".",
+                    exp.package_dir.display(),
+                    exp.face_signatures_count,
+                    exp.mesh_controls_count,
+                ))])
+            }
+            Ok(Err(e)) | Err(e) => fail(format!("Export study bundle failed: {e}")),
         }
     }
 }
@@ -988,7 +1253,16 @@ impl ServerHandler for Clay {
             .with_instructions(
                 "Clay builds parts from design scripts. Read `guide` first; then build, render \
                  (several views and sections), measure, fix, and export. To try other values of \
-                 a script's parameters, `build` with `base` and `set` instead of resending it.",
+                 a script's parameters, `build` with `base` and `set` instead of resending it. \
+                 For fast inline engineering checks during iteration, call `analysis_capabilities` \
+                 to see supported physics, boundary conditions, units and material ids, then \
+                 `analyze` (requires an explicit material and explicit units on every \
+                 boundary-condition value), `compare_studies` to compare two runs, and \
+                 `export_study_bundle` to write an inspection folder (`bundle.json`, \
+                 `blocks_estimate.json`, optional CSV/VTI fields for ParaView, and geometry or a \
+                 labelled voxel proxy). Limits: Blocks is a quick inline estimate (±20% is a \
+                 design target, not a measured guarantee or sign-off); for a full-fidelity solve, \
+                 use Sprint's \"Export to Puzzle\".",
             )
     }
 

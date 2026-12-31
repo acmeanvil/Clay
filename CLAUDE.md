@@ -16,7 +16,8 @@ through STEP with named faces to a thickness sweep solved in Puzzle (`experiment
 | `crates/clay-core` | geometry: Rhai designs over Fidget (`design.rs`), `measure.rs`, `render.rs`, `export.rs` (STL/3MF), `bounds.rs`, `tetmesh.rs` (volume meshes for CalculiX), `csg.rs` (each feature's construction, for exact B-rep) |
 | `crates/clay-core/src/prelude.rhai` | Clay's script functions written in Rhai (`hole`, `cuboid`, lattices, `infill`, `shell`, …) |
 | `crates/clay-core/src/guide.md` | the design language as agents see it (the MCP `guide` tool) |
-| `crates/clay-mcp` | the MCP server over stdio: `guide`, `build`, `render`, `measure`, `export` |
+| `crates/clay-blocks` | in-process embedding of Blocks (`../Blocks`) for fast inline structural, thermal, fluid and CHT estimates directly on Clay's Fidget SDF |
+| `crates/clay-mcp` | the MCP server over stdio: `guide`, `build`, `render`, `measure`, `export`, `analysis_capabilities`, `analyze`, `compare_studies`, `export_study_bundle` |
 | `crates/clay-tasks` | task definitions and the `clay-check` binary |
 | `crates/clay-view` | a desktop viewer: re-renders a design script whenever it's saved |
 | `experiments/lattice` | milestone 2: lattices simulated with CalculiX and Puzzle (route A real lattice, route B homogenised, the stress-graded loop) |
@@ -77,6 +78,31 @@ runs studies.
   ```
 
   Keep a WSL window open while it runs: WSL can shut down when the last one closes.
+
+## Embedded Blocks analysis
+
+`clay-mcp` embeds Blocks in-process (`crates/clay-blocks`, path dependency on sibling `../Blocks`)
+and exposes four analysis tools alongside the geometry tools:
+
+- `analysis_capabilities`: returns a compact text rendering of Blocks' capability table
+  (physics, accepted boundary-condition types with value keys and SI units, built-in material
+  library ids, and solver options).
+- `analyze`: run a quick inline structural, thermal, fluid or CHT estimate on a built design
+  (`d1`, …). Requires explicit material(s) (no silent default; resolves via
+  `blocks_core::Material::resolve` or a full SI Material JSON object) and an explicit unit on
+  every boundary-condition value (`{"value": -500, "unit": "N"}`, `{"value": 5, "unit": "MPa"}`).
+  Returns interpreted inputs with units and resolved surface areas, estimates, hotspots, a
+  `study_id`, and the full `ConfidenceReport` (including `escalation`).
+- `compare_studies`: compare two solved `study_id`s (mass, displacement, stress, safety factor,
+  temperature, heat flow, or pressure drop deltas).
+- `export_study_bundle`: write an inspection study bundle (`bundle.json`, `blocks_estimate.json`,
+  optional `blocks_fields.vti` and `blocks_fields.csv`, geometry or a labelled voxel proxy, plus
+  `design.json` and `names.json`) into a relative directory inside the server's working directory.
+
+Limits: Blocks is a quick inline estimate for design iteration, not sign-off — ±20% is a design
+target, not a measured guarantee. A study bundle is for inspection only (estimate JSON, CSV/VTI
+fields viewable in ParaView, geometry or a labelled voxel proxy); the route to a full-fidelity
+solve is Sprint's "Export to Puzzle", not a design-package handoff.
 
 ## Rules the tests enforce
 

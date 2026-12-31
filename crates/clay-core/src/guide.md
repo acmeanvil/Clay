@@ -143,3 +143,38 @@ wedge(length, slope)
 - Lattice walls and volumes come out only approximately as asked; when a requirement is
   tight (a volume range, a minimum wall), measure and adjust the cell size, the lattice
   wall and the skin until it's met.
+
+## Inline engineering analysis (`analysis_capabilities`, `analyze`, `compare_studies`, `export_study_bundle`)
+
+Once a design is built (`d1`, …), you can run quick in-process physics estimates with Blocks:
+
+- `analysis_capabilities`: lists every supported physics, accepted boundary-condition type with
+  its value keys and SI units, built-in material library ids, and solver options.
+- `analyze`: runs `solid_mechanics`, `heat_transfer`, `fluid_flow`, or
+  `conjugate_heat_transfer` directly on the built design.
+  - **Materials are required** (never defaulted): pass a library id or display name
+    (`structural_steel`, `aluminum_6061_t6`, `titanium_ti6al4v`, `copper` for solids; `air_20c`,
+    `water_20c` for fluids) or a full SI material JSON object.
+  - **Targets**: attach boundary conditions to any `feature("name", …)` from the script or to
+    the auto-registered bounding-box faces (`x_min`, `x_max`, `y_min`, `y_max`, `z_min`,
+    `z_max`).
+  - **Explicit units on every load value**: geometry inputs (`voxel_size_mm`,
+    `fluid_domain_mm`) are in mm, while every boundary-condition parameter in `values` must be
+    `{"value": <number>, "unit": "<unit>"}` — for example `{"z": {"value": -500, "unit": "N"}}`,
+    `{"p": {"value": 5, "unit": "MPa"}}`, or `{"T": {"value": 100, "unit": "C"}}`. The reply
+    echoes the material, voxel size, and every interpreted load with units and resolved surface
+    area.
+- `compare_studies`: compares two `study_id`s from `analyze` to check how a design change
+  moved mass, displacement, stress, safety factor, temperature, or pressure drop.
+- `export_study_bundle`: writes an inspection folder (`bundle.json`, `blocks_estimate.json`,
+  optional `blocks_fields.vti` and `blocks_fields.csv` viewable in ParaView, geometry or a
+  labelled voxel proxy, plus `design.json`/`names.json`) into a relative directory inside the
+  server's working directory (refuses absolute paths, `..`, and non-empty directories unless
+  `overwrite: true`).
+
+**Limits:** `analyze` is a quick inline estimate for design iteration, not sign-off — ±20% is
+a design target, not a measured guarantee. Always read the full `confidence report` in the
+reply (uncertainty percentages or "not estimated", under-resolved regions, omitted physics,
+physics flags, and escalation advice). A study bundle is for inspection only (estimate JSON,
+CSV/VTI fields in ParaView, geometry or voxel proxy); for a full-fidelity solve, export to
+Puzzle from Sprint.

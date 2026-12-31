@@ -93,6 +93,17 @@ server's tools:
 | `render` | a shaded PNG from a named view or any angle, optionally cut by a section plane |
 | `measure` | exact bounds, volume, area, wall thickness and each named feature (from a mesh) |
 | `export` | an STL or 3MF file |
+| `analysis_capabilities` | compact table of Blocks physics, boundary-condition keys/units, material library ids, and solver options |
+| `analyze` | quick inline engineering estimate (structural, thermal, fluid or CHT) via embedded Blocks; requires explicit material(s) and explicit units on every load value |
+| `compare_studies` | compare two analyzed studies (displacement, stress, safety factor, thermal or flow deltas) |
+| `export_study_bundle` | write an inspection study bundle (`bundle.json`, `blocks_estimate.json`, optional `blocks_fields.vti`/`blocks_fields.csv`, geometry or labelled voxel proxy) inside the working directory |
+
+**Inline analysis limits:** `analyze` is a quick estimate for design iteration, not engineering
+sign-off — ±20% is a design target, not a measured guarantee, and every reply prints the full
+`ConfidenceReport` (uncertainty percentages or "not estimated", under-resolved regions, omitted
+physics, flags, and escalation advice). `export_study_bundle` writes a folder for inspection
+(estimate JSON, CSV/VTI fields viewable in ParaView, geometry or a labelled voxel proxy); for a
+full-fidelity solve, use Sprint's "Export to Puzzle".
 
 To give it to an agent in looking_glass, add it to `~/.config/looking-glass/config.toml`:
 

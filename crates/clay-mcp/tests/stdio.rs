@@ -551,11 +551,19 @@ fn unknown_arguments_are_refused() {
 }
 
 #[test]
-fn blocks_analyze_compare_and_export_puzzle_over_stdio() {
+fn blocks_analyze_compare_and_export_study_bundle_over_stdio() {
     let dir = std::env::temp_dir().join(format!("clay-mcp-blocks-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let mut s = Server::start(&dir);
+
+    // `analysis_capabilities` returns a compact rendering of Blocks' capability table.
+    let (err, caps_text, _) = s.call("analysis_capabilities", json!({}));
+    assert!(!err, "analysis_capabilities failed: {caps_text}");
+    assert!(caps_text.contains("solid_mechanics"), "{caps_text}");
+    assert!(caps_text.contains("structural_steel"), "{caps_text}");
+    assert!(caps_text.contains("enable_agfem"), "{caps_text}");
+    assert!(caps_text.contains("velocity_inlet"), "{caps_text}");
 
     let script = r#"
         let h = param("h", 10.0, #{ min: 4.0, max: 20.0, unit: "mm" });
@@ -572,8 +580,40 @@ fn blocks_analyze_compare_and_export_puzzle_over_stdio() {
 
     let bcs = json!([
         { "id": "fix_root", "type": "fixed", "targets": ["root_mount"], "values": {} },
-        { "id": "load_tip", "type": "force", "targets": ["tip_load"],   "values": { "z": -500.0 } }
+        { "id": "load_tip", "type": "force", "targets": ["tip_load"],   "values": { "z": { "value": -500.0, "unit": "N" } } }
     ]);
+
+    // Unset solid_material must be rejected with available presets listed (no silent default).
+    let (err, no_mat, _) = s.call(
+        "analyze",
+        json!({
+            "design": "d1",
+            "boundary_conditions": bcs,
+            "voxel_size_mm": 2.5
+        }),
+    );
+    assert!(err, "expected missing material error: {no_mat}");
+    assert!(
+        no_mat.contains("solid_material is required")
+            && no_mat.contains("structural_steel")
+            && no_mat.contains("aluminum_6061_t6"),
+        "{no_mat}"
+    );
+
+    // Bare numeric load value without explicit unit must be rejected.
+    let (err, bare_val, _) = s.call(
+        "analyze",
+        json!({
+            "design": "d1",
+            "solid_material": "structural_steel",
+            "boundary_conditions": [
+                { "id": "fix_root", "type": "fixed", "targets": ["root_mount"], "values": {} },
+                { "id": "load_tip", "type": "force", "targets": ["tip_load"], "values": { "z": -500.0 } }
+            ],
+            "voxel_size_mm": 2.5
+        }),
+    );
+    assert!(err, "expected bare number without unit to fail: {bare_val}");
 
     let (err, a1, _) = s.call(
         "analyze",
@@ -587,12 +627,34 @@ fn blocks_analyze_compare_and_export_puzzle_over_stdio() {
     assert!(!err, "analyze d1 failed: {a1}");
     assert!(a1.contains("max displacement:"), "{a1}");
     assert!(a1.contains("peak von Mises stress:"), "{a1}");
+    assert!(a1.contains("Structural steel"), "{a1}");
+    assert!(a1.contains("voxel: 2.500 mm"), "{a1}");
+    assert!(a1.contains("z = -500 N"), "{a1}");
+    assert!(a1.contains("confidence report:"), "{a1}");
+    assert!(a1.contains("under-resolved regions:"), "{a1}");
+    assert!(a1.contains("omitted physics:"), "{a1}");
     let study1 = a1
         .split_whitespace()
         .find(|w| w.starts_with("study_"))
         .unwrap()
         .trim_end_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_')
         .to_string();
+
+    // Second analysis on the same d1 targeting auto box faces must succeed (U-C3).
+    let (err, a1_faces, _) = s.call(
+        "analyze",
+        json!({
+            "design": "d1",
+            "solid_material": "structural_steel",
+            "boundary_conditions": [
+                { "id": "fix_xmin", "type": "fixed", "targets": ["x_min"], "values": {} },
+                { "id": "load_xmax", "type": "force", "targets": ["x_max"], "values": { "z": { "value": -0.5, "unit": "kN" } } }
+            ],
+            "voxel_size_mm": 2.5
+        }),
+    );
+    assert!(!err, "second analyze on box faces failed: {a1_faces}");
+    assert!(a1_faces.contains("-0.5 kN (-500 N)"), "{a1_faces}");
 
     let (err, a2, _) = s.call(
         "analyze",
@@ -618,15 +680,241 @@ fn blocks_analyze_compare_and_export_puzzle_over_stdio() {
     assert!(!err, "compare_studies failed: {cmp}");
     assert!(cmp.contains("max_displacement"), "{cmp}");
 
-    let (err, exp, _) = s.call(
-        "export_puzzle",
-        json!({"study_id": study1, "out_dir": "puzzle_handoff", "design_name": "clay_beam"}),
+    // Verify the MCP tool list includes `analysis_capabilities` and `export_study_bundle`
+    // and does NOT expose the retired `export_puzzle` name.
+    let tools = s.rpc("tools/list", json!({}));
+    let names: Vec<&str> = tools["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"analysis_capabilities"), "{names:?}");
+    assert!(names.contains(&"export_study_bundle"), "{names:?}");
+    assert!(!names.contains(&"export_puzzle"), "{names:?}");
+
+    // Path containment checks on export_study_bundle (S-2).
+    let (err, abs_err, _) = s.call(
+        "export_study_bundle",
+        json!({"study_id": study1, "out_dir": "/tmp/clay-escape-test"}),
     );
-    assert!(!err, "export_puzzle failed: {exp}");
-    assert!(dir.join("puzzle_handoff/design.json").exists());
-    assert!(dir.join("puzzle_handoff/names.json").exists());
-    assert!(dir.join("puzzle_handoff/blocks_estimate.json").exists());
-    assert!(dir.join("puzzle_handoff/blocks_fields.vti").exists());
+    assert!(err && abs_err.contains("absolute path"), "{abs_err}");
+    let (err, dotdot_err, _) = s.call(
+        "export_study_bundle",
+        json!({"study_id": study1, "out_dir": "../clay-escape-test"}),
+    );
+    assert!(err && dotdot_err.contains(".."), "{dotdot_err}");
+
+    let (err, exp, _) = s.call(
+        "export_study_bundle",
+        json!({"study_id": study1, "out_dir": "study_bundle", "design_name": "clay_beam"}),
+    );
+    assert!(!err, "export_study_bundle failed: {exp}");
+    assert!(
+        !exp.contains("ready for Puzzle full-fidelity FEM"),
+        "must not claim ready for Puzzle: {exp}"
+    );
+    assert!(exp.contains("bundle.json"), "{exp}");
+    assert!(exp.contains("voxel proxy"), "{exp}");
+    assert!(exp.contains("Export to Puzzle"), "{exp}");
+    assert!(dir.join("study_bundle/bundle.json").exists());
+    assert!(dir.join("study_bundle/design.json").exists());
+    assert!(dir.join("study_bundle/names.json").exists());
+    assert!(dir.join("study_bundle/blocks_estimate.json").exists());
+    assert!(dir.join("study_bundle/blocks_fields.vti").exists());
+    assert!(dir.join("study_bundle/blocks_fields.csv").exists());
+
+    // Exporting again into the now non-empty directory must fail unless overwrite: true.
+    let (err, nonempty_err, _) = s.call(
+        "export_study_bundle",
+        json!({"study_id": study1, "out_dir": "study_bundle", "design_name": "clay_beam"}),
+    );
+    assert!(err && nonempty_err.contains("not empty"), "{nonempty_err}");
+    let (err, exp_ow, _) = s.call(
+        "export_study_bundle",
+        json!({"study_id": study1, "out_dir": "study_bundle", "design_name": "clay_beam", "overwrite": true}),
+    );
+    assert!(!err, "export_study_bundle overwrite failed: {exp_ow}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn analyze_progress_sidecar_script_path_and_cancellation() {
+    let dir = std::env::temp_dir().join(format!("clay-mcp-p1-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let script = r#"
+        let beam = cuboid([0.0, 0.0, 0.0], [80.0, 10.0, 10.0]);
+        let _root = feature("root", cuboid([-0.5, -1.0, -1.0], [0.5, 11.0, 11.0]));
+        let _tip = feature("tip", cuboid([79.5, -1.0, -1.0], [80.5, 11.0, 11.0]));
+        beam
+    "#;
+    std::fs::write(dir.join("beam.rhai"), script).unwrap();
+
+    let mut s = Server::start(&dir);
+    let (err, b1, _) = s.call("build", json!({"script": script}));
+    assert!(!err, "build failed: {b1}");
+
+    let bcs = json!([
+        { "id": "fix_root", "type": "fixed", "targets": ["root"], "values": {} },
+        { "id": "load_tip", "type": "force", "targets": ["tip"], "values": { "z": { "value": -250.0, "unit": "N" } } }
+    ]);
+
+    // script_path must enforce cwd containment (S-2).
+    let (err, bad_sp, _) = s.call(
+        "analyze",
+        json!({
+            "design": "d1",
+            "solid_material": "structural_steel",
+            "boundary_conditions": bcs,
+            "voxel_size_mm": 2.5,
+            "script_path": "../escape.rhai"
+        }),
+    );
+    assert!(err && bad_sp.contains(".."), "{bad_sp}");
+
+    // Send analyze with _meta.progressToken and collect notifications/progress (U-C4 + U-C1).
+    s.next += 1;
+    let analyze_id = s.next;
+    s.send(json!({
+        "jsonrpc": "2.0",
+        "id": analyze_id,
+        "method": "tools/call",
+        "params": {
+            "name": "analyze",
+            "arguments": {
+                "design": "d1",
+                "solid_material": "structural_steel",
+                "boundary_conditions": bcs,
+                "voxel_size_mm": 2.5
+            },
+            "_meta": { "progressToken": "tok-beam" }
+        }
+    }));
+
+    let mut progress_msgs = Vec::new();
+    let analyze_reply = loop {
+        let mut line = String::new();
+        assert!(s.stdout.read_line(&mut line).unwrap() > 0, "server closed");
+        let v: Value = serde_json::from_str(&line).unwrap();
+        if v["method"] == "notifications/progress" {
+            progress_msgs.push(v["params"].clone());
+        } else if v["id"] == analyze_id {
+            break v;
+        }
+    };
+    assert!(
+        progress_msgs
+            .iter()
+            .any(|p| p["progressToken"] == "tok-beam"),
+        "expected progress notifications, got: {progress_msgs:?}"
+    );
+    assert_ne!(analyze_reply["result"]["isError"], true, "{analyze_reply}");
+    let out_text = text_of(&analyze_reply);
+    assert!(
+        out_text.contains("results file written: beam.blocks-results.json"),
+        "{out_text}"
+    );
+
+    // Verify sidecar JSON and companion field binary written next to beam.rhai (U-C1).
+    let sidecar_path = dir.join("beam.blocks-results.json");
+    assert!(sidecar_path.exists());
+    let sidecar: Value =
+        serde_json::from_str(&std::fs::read_to_string(&sidecar_path).unwrap()).unwrap();
+    assert_eq!(sidecar["schema_version"], 1);
+    assert_eq!(sidecar["design_id"], "d1");
+    assert!(sidecar["summary"]["confidence"]["overall_grade"].is_string());
+    assert!(sidecar["summary"]["confidence"]["escalation"]["recommended"].is_boolean());
+    assert!(sidecar["summary"]["confidence"]["ready_for_puzzle"].is_null());
+    assert!(
+        !sidecar["summary"]["interpreted_features"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        !sidecar["boundary_conditions"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let field_file = sidecar["field_data"]["file"].as_str().unwrap();
+    assert!(
+        dir.join(field_file).exists(),
+        "missing field file {field_file}"
+    );
+
+    // Verify MCP cancellation notification + unrelated tool concurrency (U-C4).
+    s.next += 1;
+    let cancel_req_id = s.next;
+    s.send(json!({
+        "jsonrpc": "2.0",
+        "id": cancel_req_id,
+        "method": "tools/call",
+        "params": {
+            "name": "analyze",
+            "arguments": {
+                "design": "d1",
+                "solid_material": "structural_steel",
+                "boundary_conditions": bcs,
+                "voxel_size_mm": 0.8
+            }
+        }
+    }));
+    // Immediately send an unrelated tool (`guide`) and a cancellation notification.
+    s.next += 1;
+    let guide_id = s.next;
+    s.send(json!({
+        "jsonrpc": "2.0",
+        "id": guide_id,
+        "method": "tools/call",
+        "params": { "name": "guide", "arguments": {} }
+    }));
+    s.send(json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/cancelled",
+        "params": { "requestId": cancel_req_id, "reason": "user cancelled" }
+    }));
+
+    // Both guide and (optionally cancelled) analyze complete cleanly without wedging the server.
+    let mut got_guide = false;
+    let mut got_cancel_req = false;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !got_guide && std::time::Instant::now() < deadline {
+        let mut line = String::new();
+        assert!(s.stdout.read_line(&mut line).unwrap() > 0, "server closed");
+        let v: Value = serde_json::from_str(&line).unwrap();
+        if v["id"] == guide_id {
+            assert_ne!(v["result"]["isError"], true, "{v}");
+            got_guide = true;
+        } else if v["id"] == cancel_req_id {
+            got_cancel_req = true;
+        }
+    }
+    assert!(got_guide, "unrelated guide tool did not reply");
+    let _ = got_cancel_req;
+
+    // Subsequent build & quick analyze after cancellation still work cleanly.
+    let (err, b2, _) = s.call(
+        "build",
+        json!({"script": "cuboid([0, 0, 0], [40, 10, 10])"}),
+    );
+    assert!(!err, "build after cancel failed: {b2}");
+    let (err, a2, _) = s.call(
+        "analyze",
+        json!({
+            "design": "d2",
+            "solid_material": "aluminum_6061_t6",
+            "boundary_conditions": [
+                { "id": "fix", "type": "fixed", "targets": ["x_min"], "values": {} },
+                { "id": "load", "type": "force", "targets": ["x_max"], "values": { "z": { "value": -100.0, "unit": "N" } } }
+            ],
+            "voxel_size_mm": 2.5
+        }),
+    );
+    assert!(!err, "analyze after cancel failed: {a2}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

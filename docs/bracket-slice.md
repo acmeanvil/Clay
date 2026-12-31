@@ -294,3 +294,11 @@ Puzzle's ADR 0101, "Design packages", is still proposed. Clay's format differs f
 | | adds a `bodies` list and the volume check |
 | explicit, implicit and combined parts, interfaces and fields | `explicit` parts only |
 | import, a JSON schema, a check command and in-place re-import, in Puzzle | none of these exist yet; the loader is Clay's `load.py` |
+
+Note that `clay-mcp`'s `export_study_bundle` tool writes a Blocks inspection study bundle
+(`bundle.json`, `blocks_estimate.json`, optional `blocks_fields.vti` and `blocks_fields.csv`,
+geometry or a labelled voxel proxy, plus `design.json`/`names.json`), which is distinct from
+the provisional `format: 0` exact-STEP B-rep package produced by `experiments/brep/package.py`
+and loaded by `experiments/bracket/load.py`. The ADR 0101 design-package importer will not be
+built in Puzzle; the route to a full-fidelity Puzzle solve is Sprint's native Puzzle-project
+export (`project.toml`).
